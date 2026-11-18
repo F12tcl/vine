@@ -33,9 +33,11 @@ and feedback recovered from notes are evidence, not formal rules.
 ## Make the smallest complete change
 
 Inspect affected code and search callers, tests, fixtures, configuration and exports before
-editing. Preserve boundaries, interfaces, validation and error handling when moving code.
+editing. Preserve boundaries, public contracts, trust-boundary validation and required failure
+recovery when moving code.
 Record the starting revision and pre-existing differences to isolate this task's changes.
-Use the [shared checks](references/simplify.md#checks) when choosing or reusing an implementation.
+Use the [shared checks](references/simplify.md#checks) when choosing or reusing an implementation,
+including internal contracts and defensive code.
 For a bug fix, trace failing callers to the shared cause and fix it there once; use caller-specific
 changes only when their contracts differ. Verify the other callers still work.
 Take the first option that fully solves the task:

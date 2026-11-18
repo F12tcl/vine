@@ -65,8 +65,10 @@ to handle findings and save the decision before `vine task done`; the CLI does n
 - **Performance:** trace slow paths at the expected workload. Check repeated I/O, queries or work
   in hot loops; use measurements or operation counts before claiming a slowdown matters.
 - **Lean implementation:** use the [shared checks](../vine/references/simplify.md#checks) for
-  compatible reuse, responsibility boundaries and clarity. Report concrete consequences and
-  minimal fixes; preserve behavior and boundaries. These checks do not authorize editing.
+  compatible reuse, responsibility boundaries, clarity and defensive code. For a redundant defense,
+  show where its contract is established and why it remains valid at the check. Report concrete
+  consequences and minimal fixes; preserve behavior and boundaries. These checks do not authorize
+  editing.
 
 A documented `shortcut: <limit>, <when to upgrade>` is an explicit trade-off, not automatically a
 finding. It becomes a finding when actual requirements or expected load cross that limit.

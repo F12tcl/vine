@@ -219,7 +219,10 @@ class VineProject:
                 "## Code Style & Patterns\n"
                 "- **High Cohesion**: Keep related responsibilities together; split unrelated logic when it causes a concrete change or testing problem.\n"
                 "- **Low Coupling**: Use established module interfaces and dependency direction; avoid private-state dependencies and cycles.\n"
-                "- **Clear Simplification**: Preserve behavior, public interfaces, validation and failure recovery; prefer readability over fewer lines and retain useful abstractions and rationale comments.\n",
+                "- **Trusted Internals**: Validate at trust boundaries; trust established internal contracts for unchanged values. "
+                "Defensive branches need a reachable failure and an explicit response; do not mask contract violations. "
+                "Preserve required defaults/recovery and revalidate state that may change before use.\n"
+                "- **Clear Simplification**: Preserve public behavior, interfaces, trust-boundary validation and required failure recovery; prefer readability over fewer lines and retain useful abstractions and rationale comments.\n",
                 encoding="utf-8",
             )
 

@@ -4,8 +4,8 @@
 
 **Project-local lifecycle and memory for AI coding agents.**
 
-One workflow across Claude Code, Codex, Pi and Antigravity. The project's records travel with
-the repository, not with a chat window.
+Give Claude Code, Codex, Pi and Antigravity a shared workflow for planning, implementation,
+review and handoff. Keep the project's knowledge in readable files alongside the code.
 
 [![npm](https://img.shields.io/npm/v/vine-harness?logo=npm&label=npm)](https://www.npmjs.com/package/vine-harness)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
@@ -13,390 +13,1219 @@ the repository, not with a chat window.
 [![Node 16+](https://img.shields.io/badge/node-16%2B-339933?logo=node.js&logoColor=white)](package.json)
 [![Hosts](https://img.shields.io/badge/hosts-Claude%20Code%20%7C%20Codex%20%7C%20Pi%20%7C%20Antigravity-8a2be2)](#supported-hosts)
 
-[Quick start](#quick-start) · [Why Vine](#why-vine) · [How it works](#how-it-works) · [Commands](#command-reference) · [中文说明](#中文说明)
+[Quick start](#quick-start) · [Workflow](#the-everyday-workflow) · [Commands](#command-reference) · [中文说明](#中文说明)
 
 </div>
 
----
+Agent work often spans multiple conversations, machines and coding tools. Without an explicit
+handoff, the next session has to reconstruct the goal, repeat investigations and guess which
+checks still apply. Vine gives that work a durable home: project rules, task specs, execution
+notes and versioned checkpoints.
 
-Every new agent session starts blind: it re-reads the codebase, re-derives decisions, and forgets
-what the last window learned. Vine gives the project a small, explicit set of records for
-recovery, so any host can pick up where the last one stopped.
+**The agent investigates, makes decisions, writes code and evaluates evidence. The CLI assembles
+context, validates records and saves them.** Vine uses the Python standard library at runtime;
+it does not call a model or require a memory service. Your coding host supplies the agent.
 
-**Agents investigate, decide and summarize. The Python standard-library CLI validates, assembles
-and saves their records.** There is no model service, global profile or memory database.
+## Contents
+
+- [Why Vine](#why-vine)
+- [Quick start](#quick-start)
+- [Installation options](#installation-options)
+- [The everyday workflow](#the-everyday-workflow)
+- [Three skills, one workflow](#three-skills-one-workflow)
+- [Project records](#project-records)
+- [Context and session recovery](#context-and-session-recovery)
+- [Checkpoints and verification](#checkpoints-and-verification)
+- [From experience to project rules](#from-experience-to-project-rules)
+- [Supported hosts](#supported-hosts)
+- [Configuration](#configuration)
+- [Command reference](#command-reference)
+- [Upgrades and removal](#upgrades-and-removal)
+- [Troubleshooting](#troubleshooting)
+- [How the project is organized](#how-the-project-is-organized)
+- [Contributing](#contributing)
+- [中文说明](#中文说明)
+- [License and acknowledgements](#license-and-acknowledgements)
 
 ## Why Vine
 
-- 🧭 **Recover in one command.** `vine context` assembles purpose, architecture, conventions and
-  unfinished work. Use `vine context --query "<keywords/path>"` when the overview omits a relevant
-  rule. An unbound session still sees project progress — no task selection required.
-- 🔁 **Handoffs survive interruptions.** Checkpoints are versioned against the record you read and
-  saved under a short OS lock, so two windows cannot silently overwrite each other.
-- 🔎 **Experience remains inspectable.** Optional checkpoint reflection preserves correction,
-  verified-fix and decision candidates plus rule-use feedback. Candidates stay in task evidence
-  until an explicit validated rule proposal promotes them.
-- 📚 **One responsibility per record.** Purpose, architecture, rules, lifecycle, scope and notes
-  each have exactly one home. No progress master document, no duplicate memory.
-- 🌱 **Rules compound.** Completing a task distills reusable lessons and debt into conventions,
-  with provenance and exact-match validation instead of a similarity engine.
-- 🔌 **Host-native, not host-locked.** The same records work across Claude Code, Codex, Pi and
-  Antigravity; each adapter installs into that host's native skill and hook directories.
-- 🪶 **Minimal by construction.** Trellis-inspired lifecycle, grill-with-docs decision rounds and
-  Ponytail's least-code discipline, without a service to run or a database to sync.
+- **Resume with the right context.** `vine context` brings together the project's purpose,
+  architecture, conventions and unfinished work. Topic and path queries help find relevant rules.
+- **Carry work between hosts.** A task's scope, decisions, validation and next steps remain in
+  the project when you switch between Claude Code, Codex, Pi and Antigravity.
+- **Keep handoffs trustworthy.** Checkpoints use record revisions and a short OS lock to detect
+  competing writers. Validation records retain the code state they actually tested.
+- **Write the smallest complete solution.** Search for compatible existing code first, prefer
+  standard-library features and keep responsibilities cohesive and dependencies explicit.
+- **Review according to risk.** The workflow requires review for security, persistent writes,
+  public contracts, concurrency and module-boundary changes, as well as explicit review requests.
+- **Turn verified experience into better rules.** Candidate lessons and rule-use feedback stay
+  inspectable in notes. Explicit proposals add, revise or remove conventions on task completion.
+- **Keep each fact in one place.** Lifecycle status, acceptance criteria, architecture and
+  execution evidence have separate owners, so a handoff does not create another progress ledger.
+
+Vine is useful for long-running changes, interrupted work, projects with several agent windows,
+and teams that want readable task history and engineering rules. It also works with a single host.
+Small changes can use a free-session checkpoint without creating a task.
 
 ## Quick start
 
-Requires **Python 3.9+** and, for the npm path, **Node 16+**.
+Install **Python 3.9+** first. The npm launcher also requires **Node 16+**; your coding host may
+have its own newer runtime requirements.
 
 ```bash
-# 1. Install
 npm install -g vine-harness
-#    zero-install:  npx vine-harness init
-#    from source:   pip install -e .
-
-# 2. Initialize the project you are in
-vine init --claude --codex --pi -u alice
-
-# 3. See where the project stands
+cd path/to/your-project
+vine init --codex -u alice
 vine context
 ```
 
-`vine init` accepts `--claude`, `--codex`, `--pi`, `--antigravity`, or `--all`. With no flags it
-detects existing host directories; an empty repository gets all four adapters.
-
-Start a substantial piece of work, or keep small work in a free session:
+Replace `path/to/your-project` with your repository root. Choose the adapters you use:
 
 ```bash
-vine task new "Relay adapter"   # create the spec and notes
-vine task start <id>            # bind this conversation to that task
-vine task status                # current goal, scope and progress
+vine init --claude --codex --pi -u alice
+# Or include every supported host:
+vine init --all -u alice
 ```
 
-The everyday loop:
+`vine init` creates project records and installs the selected skills and adapters. With no host
+flags, it detects recognizable existing platform files; when none are found, it installs all four
+adapters. An ordinary `init` inside an existing Vine project re-enters that project rather than
+resetting its records. Run initialization and forced reinitialization from the intended project root.
+
+`init --force` overwrites edited managed skills, hook scripts and the Pi extension. For routine
+refreshes, preview with `vine update --dry-run` and use `vine update -n` to merge custom templates;
+keep a copy of edits before forcing replacement. See [upgrades and removal](#upgrades-and-removal).
+
+Open or restart your coding host in the project so it can discover the installed assets. Ask it to
+use the `vine` skill for implementation, `grill` for unresolved design decisions or `review` for
+inspection. [Host setup](#supported-hosts) explains automatic recovery and Pi's slash commands.
+
+For your first substantial change:
 
 ```bash
-vine context                  # recover purpose, rules and open work
-vine task start <id>          # select a task if not already bound and active
-# ... implement the smallest complete change ...
-# ... simplify this task's diff, then verify the final code ...
-# ... review when required; record the verdict or a concrete low-risk skip reason ...
+vine task new "Add retry support" --desc "Retry requests only when repetition is safe."
+vine task list
+vine task start <task-id>
+vine context
+```
+
+Replace `<task-id>` with the ID printed by `task new`. A new task is in **planning** and normally
+binds this conversation; `task start` moves it to **active**. Write its scope and acceptance criteria
+before implementation. Continue an already-bound active task directly.
+
+These examples assume the coding host's shell supplies a conversation identity. In a standalone
+terminal, use a stable `vine --session <your-id>` prefix for lifecycle and checkpoint commands;
+see [session identity](#session-identity).
+
+## Installation options
+
+### npm
+
+```bash
+npm install -g vine-harness
+vine --version
+```
+
+The npm package includes the Python engine and assets. Its launcher adds the package to
+`PYTHONPATH` and forwards arguments to `python -m vine`; an additional pip installation is not
+required. It installs both `vine` and the shorter `vn` command, with no npm runtime dependencies.
+Python must already be available on your machine.
+
+### Run with npx
+
+```bash
+npx vine-harness init --codex -u alice
+npx vine-harness context
+```
+
+Use this when you prefer running the package without a permanent global npm installation. Continue
+using the `npx vine-harness` prefix in place of `vine`; the Python requirement is the same.
+
+### Python from source
+
+```bash
+git clone https://github.com/F12tcl/vine.git
+cd vine
+python -m pip install -e .
+vine --version
+```
+
+Use `python3` where that is your system's Python command. A virtual environment is suitable for
+isolating an editable development installation. The Python entry point is `vine`; the `vn` alias
+belongs to the npm launcher. From the source checkout, `python -m vine --help` also works without
+installing an entry point.
+
+After installing, change to the project you want to manage and run `vine init` there.
+
+### Pi package
+
+Vine also exposes its skills and extension through Pi's package system:
+
+```bash
+pi install npm:vine-harness
+```
+
+This registers the packaged extension and skills with an existing Pi installation. Project records
+still live in `.vine/`. The separate `vine init --pi` path installs those records and a project-local
+extension; see [Pi](#pi) when choosing which extension loading path to enable.
+
+## The everyday workflow
+
+The saved lifecycle in `task.json` is **planning → active → done**. Completion moves the task into
+the archive; `task list --all` displays archived records as `archived`. Checkpoints preserve progress
+throughout the work, not only at the end.
+
+```mermaid
+flowchart LR
+    A[Recover context] --> B[Set scope]
+    B --> C[Implement]
+    C --> D[Simplify task diff]
+    D --> E[Verify final code]
+    E --> F[Review or record low-risk reason]
+    F --> G[Save checkpoint]
+    G --> H[Complete and archive]
+    F -->|Blocking finding| C
+```
+
+### 1. Recover and select the work
+
+```bash
+vine context
+vine task list
+vine task start <task-id>
+vine context
+```
+
+At session entry or after compaction, reuse fresh Vine context already injected by the host;
+otherwise run `vine context`. An unbound conversation can still see project progress. Select a
+clearly matching task, then refresh context. If it is already bound and active, continue it.
+
+Read the full conventions, relevant architecture, task `spec.md` and `notes.md` before editing.
+Context excerpts help navigate those records; they do not replace them.
+
+### 2. Settle the scope
+
+Use `grill` when the request contains material uncertainty. The agent investigates code, callers,
+tests and configuration first, then asks about decisions the repository cannot answer. It records
+agreed scope and observable acceptance in the task spec.
+
+For example, a retry task might specify:
+
+```markdown
+## Goal
+Retry transient failures only for requests whose contract allows safe repetition.
+
+## Acceptance
+- Existing request and error interfaces remain compatible.
+- Retry limits and exhausted retries have regression coverage.
+- Operations that can duplicate a write keep their current behavior.
+
+## Boundaries
+Adding a new idempotency mechanism is a separate change.
+```
+
+This is an illustrative application task, not a feature built into Vine. A clear implementation
+request can proceed directly; every task does not need a question round or an ADR.
+
+### 3. Implement the smallest complete change
+
+The `vine` skill follows the Ponytail ladder:
+
+1. Omit features, options and flexibility outside the request.
+2. Reuse existing code when behavior, validation, errors and state semantics match.
+3. Prefer the standard library or native platform.
+4. Use an already-installed dependency before adding another package for a small helper.
+5. Use one clear line when readable; otherwise write the minimum correct implementation.
+
+Keep logic for the same responsibility together and use established module interfaces. Preserve
+trust-boundary validation, required failure recovery, security and accessibility. Cover changed
+non-trivial branches, loops, parsers and security behavior with meaningful tests. Mark deliberate debt as
+`shortcut: <the limit>, <when to upgrade>`.
+
+### 4. Simplify and verify
+
+After implementation, inspect this task's diff against its starting revision. The
+[scoped self-check](vine/assets/skills/vine/references/simplify.md#implementation-self-check) checks
+compatible reuse, high cohesion, low coupling and clarity while preserving the completed behavior.
+Validate at trust boundaries and trust established internal contracts for unchanged values. The
+self-check targets redundant guards and error-masking fallbacks; defensive branches need a reachable
+failure and an explicit response. Keep required errors, documented defaults and optional inputs,
+real failure recovery, and revalidation of mutable/shared state when an earlier check can become stale.
+Improvements requiring a broader refactor remain separately scoped work.
+
+```bash
+vine context --json
+# Run the project's relevant checks against the final change.
+vine context --json
+```
+
+Keep the actual commands and results. Record the tested fingerprint only if the full code state
+is unchanged afterward; otherwise rerun affected checks or label the earlier results historical.
+See [verification records](#checkpoints-and-verification) and this repository's
+[contributor checks](#contributing).
+
+### 5. Review and save the handoff
+
+Before declaring implementation finished, assess the
+[required-review policy](vine/assets/skills/review/SKILL.md#when-review-is-required).
+Full review is required for:
+
+- An explicit request for review.
+- Security or trust boundaries.
+- Persistent writes and their failure recovery.
+- Public APIs, CLI behavior, configuration/data formats or compatibility.
+- Concurrency and shared state.
+- Module dependencies, interfaces or responsibility changes.
+
+Low-risk local edits, documentation corrections and formatting can omit full review when none of
+those conditions applies, with a concrete reason in notes. Documentation that changes a public
+contract or agent policy can still require review. For high-risk work, prefer an independent
+read-only reviewer when useful host delegation is available.
+
+A blocking verdict keeps the task unfinished. Fix within the authorized scope, repeat the scoped
+self-check, rerun affected verification and review the revised change. Reviewers remain read-only.
+
+Prepare the payload described under [checkpoints](#checkpoints-and-verification), then save:
+
+```bash
 vine checkpoint --file .vine/handoff.json
-vine task done                # distill lessons, complete and archive
 ```
 
-## How it works
+Record completed work, checks, blockers, next actions, the review result or skip reason, and useful
+reflection. Save after meaningful stages, significant verification or blockers, before switches,
+compaction or handoff, and before ending a reply with substantive progress.
 
-```
-        ┌─────────────────────────────────────────────┐
-        │                vine context                 │
-        │  purpose · conventions · open tasks · specs │
-        └──────────────────────┬──────────────────────┘
-                               ▼
-   task start ──► implement · simplify this task's diff
-                               │
-                               ▼
- verify · review decision ──► vine checkpoint ──► notes.md + journal link
-                               │
-                               ▼
-          vine task done ──► distill rules · archive
+### 6. Complete and archive
+
+Once acceptance criteria are met, collect this task's debt markers, reflection and rule-use
+feedback in notes. Evaluate any reusable lesson against the full conventions and prepare explicit
+rule operations if justified. Save the final checkpoint, then run:
+
+```bash
+vine task done
+vine task list --all
 ```
 
-`vine context` reads the nearest `.vine/` project's formal records without selecting a task,
-migrating state, refreshing chat indexes or calling a model. Output has a fixed
-**18000-character** budget: bound work and conventions receive priority, with blockers and next
-actions ahead of completed history. Other tasks and
-handoffs carry omission counts and full-source paths. These are deterministic excerpts, not
-model summaries.
+With `auto_distill: true`, completion validates and applies proposed lessons before marking the
+task `done` and archiving it under `.vine/archive/<YYYY-MM>/`. A rule conflict leaves the task
+unfinished for correction and retry. `vine task done <task-id>` selects a task explicitly;
+`vine task archive <task-id>` handles older completed tasks that have not yet been archived.
 
-Before final verification, the vine skill applies a
-[scoped simplification pass](vine/assets/skills/vine/references/simplify.md) to the task's changed
-lines. It checks compatible reuse, cohesive responsibilities, module boundaries and clarity while
-preserving behavior. Read-only review uses the same checks. New projects receive these engineering
-defaults; existing project conventions remain intact and use explicit rule maintenance to change.
+**The CLI does not run tests, invoke a reviewer or prove acceptance.** Those judgments and their
+evidence belong to the agent's workflow. Partial work stays active with an executable next step.
 
-Before declaring implementation finished, the [review policy](vine/assets/skills/review/SKILL.md#when-review-is-required)
-requires full review for explicit requests or changes to security/trust boundaries, persistent
-writes, public contracts, concurrency or module boundaries. Low-risk local edits, documentation
-corrections and formatting may skip it with a concrete reason in notes. Required review happens
-before `vine task done`; blocking findings return to implementation, affected verification and
-review of the revised change. Prefer independent read-only review for high-risk changes. The CLI
-prints guidance before completion but does not invoke or verify a review.
+## Three skills, one workflow
 
-Without `--query`, `vine context` derives convention relevance terms from the current task's title,
-spec and next steps. `vine context --query "<keywords/path>"` retrieves related conventions by
-topic, path or keyword. Core rules, omission hints and full-source links remain visible in either
-mode.
-
-Fresh context injected by a host can be reused for that run. Automatic recovery skips the Git
-content fingerprint and labels validation unverified; full `vine context --json` still computes
-it for verification and checkpoint preparation. Refresh context after selecting a task.
-
-Read the complete applicable conventions, specs and notes before coding. The overview is a map,
-not a substitute.
-
-## Supported hosts
-
-| Host | Skills | Context and identity |
+| Skill | Use it for | Result |
 | --- | --- | --- |
-| Claude Code | `.claude/skills/` | SessionStart uses the shared reader; session ID bridged to shell tools |
-| Codex | `.agents/skills/` | Same startup reader; native conversation ID keeps bindings independent |
-| Pi | `.agents/skills/` | Extension reads lightweight context asynchronously; session manager ID reaches shell tools |
-| Antigravity | `.agents/skills/` and project entry rules | Agent actively runs context; no automatic startup injection |
+| [grill](vine/assets/skills/grill/SKILL.md) | Material uncertainty in requirements or design | Evidence-based decision rounds and agreed scope in the right records |
+| [vine](vine/assets/skills/vine/SKILL.md) | Implementation, resumption and task completion | Small complete changes, scoped self-check, verification and cumulative handoff |
+| [review](vine/assets/skills/review/SKILL.md) | A diff, branch, PR, component or whole project | Concrete defects, test gaps and unnecessary code, with evidence and minimal fixes |
 
-The reader and helpers ship in `.vine/hooks/`, so recovery needs no original Vine source location.
-Host permission and trust settings govern hook execution; Codex project layers and hooks must be
-trusted. Antigravity's active reading differs from automatic startup injection.
+Use your host's skill picker or ask it to use the named skill. Native invocation syntax depends
+on the host; Pi also supplies the [commands below](#pi).
 
-For Pi, `pi install npm:vine-harness` loads packaged skills and the extension; `vine init --pi`
-installs project assets. `/vine`, `/grill` and `/vine-review` dispatch the shared workflow with the
-arguments you supply. Skill requests made while Pi is busy queue as native follow-up messages. On
-Windows use native PowerShell for lifecycle commands; WSL needs its own installation and an
-explicit session bridge.
+`grill` asks independent decisions whose prerequisites are settled, usually two or three in a
+round. It retains previous answers and continues independent investigation while waiting. Vocabulary
+belongs in the glossary; only decisions meeting all ADR criteria get an ADR.
 
-## One responsibility per record
+`review` traces affected callers and behavior beyond the diff, checks the applicable conventions
+and admits findings only with a concrete case. It groups findings as **Must fix**, **Should fix**
+and **Nice to have**, and concludes with `Verdict: Ship.` or `Verdict: fix <numbers> first.`
+A review-only request does not authorize implementation changes.
 
-| Information | Sole formal source | Update when |
+Running **`vine review` in a terminal prints the review protocol**. Activate the review skill in
+your agent to perform the inspection. The shared
+[context](vine/assets/skills/vine/references/context.md),
+[checkpoint](vine/assets/skills/vine/references/checkpoint.md),
+[simplification](vine/assets/skills/vine/references/simplify.md) and
+[completion](vine/assets/skills/vine/references/completion.md) references define the detailed policy.
+
+## Project records
+
+Vine stores its formal project knowledge in plain Markdown and JSON. Each kind of information has
+one authoritative location:
+
+| Information | Sole formal source | Updated by |
 | --- | --- | --- |
-| Purpose and usage | `README.md` | Product positioning or usage changes |
-| Architecture, modules, boundaries | `.vine/spec/architecture.md` | Architecture changes |
-| Engineering rules, lessons, debt | `.vine/spec/conventions.md` | Explicit task completion |
-| Vocabulary | `.vine/spec/glossary.md` | Terms settle |
-| Qualifying decisions | `.vine/spec/adr/` | Decisions settle |
-| Lifecycle state | Task `task.json` | Create, start, complete |
-| Goal, scope, acceptance | Task `spec.md` | Scope settles or changes |
-| Work done, verification, blockers, next, reflection | Task `notes.md` | Work advances |
-| Cross-task navigation and free-session handoff | `.vine/workspace/journal.md` | Useful session results |
+| Project purpose and usage | `README.md` | Product/documentation changes |
+| Architecture, modules and boundaries | `.vine/spec/architecture.md` | Agreed architecture changes |
+| Engineering rules, reusable lessons and known debt | `.vine/spec/conventions.md` | Explicit rule maintenance, normally through task completion |
+| Domain vocabulary | `.vine/spec/glossary.md` | `vine spec term` |
+| Qualifying architectural decisions | `.vine/spec/adr/` | `vine spec adr` |
+| Lifecycle status | Task `task.json` | Task lifecycle commands |
+| Goal, scope and acceptance criteria | Task `spec.md` | Scope decisions |
+| Completed work, verification, blockers, next steps and reflection | Task `notes.md` | Agent-authored checkpoints and supporting notes |
+| Cross-task navigation and free-session handoffs | `.vine/workspace/journal.md` | Checkpoints and lifecycle updates |
 
-With task notes, the journal keeps only a result sentence and a link. On `task new` or
-`task start`, a free session's detailed checkpoint moves into task notes and leaves a journal
-link. Glossary and ADR directories are created only when they have real content.
-Checkpoint reflection uses those same notes or free-session journal records. Its candidates and
-feedback are evidence, not formal rules. Explicit add/revise proposals may reference a validated
-candidate when `vine task done` applies them; direct proposals without a candidate remain valid.
+A typical initialized project looks like this; glossary and ADR files appear on first use:
 
-## Command reference
+```text
+project/
+├── README.md
+├── AGENTS.md                       # Shared agent entry guidance, when absent
+├── CLAUDE.md                       # Claude entry/import, when selected and absent
+├── .vine/
+│   ├── config.json
+│   ├── spec/
+│   │   ├── architecture.md
+│   │   ├── conventions.md
+│   │   ├── glossary.md              # Created on first term
+│   │   └── adr/                     # Created on first ADR
+│   ├── tasks/<task-id>/
+│   │   ├── task.json
+│   │   ├── spec.md
+│   │   └── notes.md
+│   ├── archive/<YYYY-MM>/<task-id>/
+│   ├── workspace/journal.md
+│   └── hooks/                      # Installed standalone readers and helpers
+├── .agents/skills/                 # Shared skill tree
+└── <host-specific configuration>   # Selected adapters only
+```
 
-| Area | Commands |
-| --- | --- |
-| Recovery | `vine context` · `vine context --json` · `vine context --query "<keywords/path>"` |
-| Tasks | `vine task new "<title>"` · `start [id]` · `list` · `status` · `done [id]` · `archive <id>` |
-| Handoff | `vine checkpoint --file <json>` |
-| Living specs | `vine spec show` · `vine spec term` · `vine spec adr` |
-| Hosts | `vine init` · `vine add <platform>` · `vine platforms` |
-| Maintenance | `vine update [--dry-run\|-f\|-s\|-n]` · `vine uninstall [--dry-run\|--keep-state]` |
-| History | `vine mem list` · `search` · `show` · `sources` · `refresh` |
-| Review | `vine review` |
+When a task has notes, the journal stores a result sentence and a link rather than copying the
+execution history. A free session uses the journal checkpoint target returned by context. On task
+creation or selection, its detailed handoff moves into task notes and leaves a navigation link.
 
-## Core concepts
+The glossary defines vocabulary rather than implementation. An ADR is appropriate only when a
+decision is **hard to reverse**, **surprising without context** and **the result of a real trade-off**.
+All three are required; other decisions stay in the task spec.
 
-<details>
-<summary><b>Checkpoints — how a handoff is written and protected</b></summary>
+Developer identity, session pointers, locks, package pointers and transcript caches are local state.
+Vine adds ignore entries for that state. Choose your repository's policy for sharing formal specs,
+tasks and archived notes: commit them or transfer them deliberately if another machine needs them.
+This Vine source repository ignores `.vine/` and generated host copies, so a Git clone alone does
+not carry its local execution records.
 
-Read `checkpoint.target`, `checkpoint.base_revision` and `code_state` from `vine context --json`,
-then write a UTF-8 JSON file with the required handoff fields. `reflection` is optional, so older
-payloads without it remain valid:
+## Context and session recovery
+
+### What context reads
+
+```bash
+vine context
+vine context --query "locking checkpoint"
+vine context --query "vine/assets/hooks/records.py"
+vine context --json
+```
+
+Context discovers the nearest `.vine/` root and reads that project's formal records. It is
+read-only: it does not select a task, migrate a handoff, refresh transcript indexes or call a model.
+It rejects record paths escaping the project boundary.
+
+Output has an **18,000-character budget**, prioritizing bound work and conventions. Blockers and
+next actions precede completed history. Omission counts and full-source paths help the agent find
+what was left out; excerpts are deterministic rather than model-generated summaries.
+
+Without `--query`, convention relevance comes from the bound task's title, spec and next steps.
+An explicit topic, keyword or path query changes excerpt selection while retaining core rules and
+source navigation. The complete conventions remain authoritative.
+
+The JSON form includes `root`, `session`, `text`, `code_state` and the checkpoint's `target` and
+`base_revision`. Use the full form when preparing validation or a save.
+
+### Automatic recovery and explicit verification
+
+Claude Code and Codex startup hooks, and Pi before-agent recovery, use the same installed reader.
+Automatic recovery is lightweight: it skips the Git content fingerprint and marks saved validation
+unverified. Antigravity follows the entry guidance and runs context actively.
+
+Reuse fresh host-injected context for the run, refresh after task selection, and run full
+`vine context --json` before verification and again after the checks. The reader lives in
+`.vine/hooks/`, so recovery does not depend on the original package's location.
+
+### Session identity
+
+Task binding is per conversation, not a single project-wide active-task choice. Claude's hooks
+bridge its native ID, Codex shell commands use `CODEX_THREAD_ID`, and Pi binds the session manager's
+ID. A new conversation selects a task by ID while keeping its own native identity.
+
+If your terminal has no host-provided identity, choose one stable ID for that conversation and
+prefix its commands consistently:
+
+```bash
+vine --session retry-work task new "Add retry support"
+vine --session retry-work task start <task-id>
+vine --session retry-work context --json
+vine --session retry-work checkpoint --file .vine/handoff.json
+```
+
+Use a different ID for a different conversation. Unidentified legacy shells share a pointer for
+compatibility, but checkpoint saves require an identity. Separate bindings stay independent;
+writes to the same task still detect record conflicts. Prefer exact task IDs, and use a concrete
+archive path when old records make a historical ID ambiguous.
+
+## Checkpoints and verification
+
+A checkpoint is a **cumulative handoff**, not a transcript or a claim that tests pass. Save the
+work the next session needs: completed changes, actual checks, blockers and an executable next step.
+
+1. Run full `vine context --json` and read the latest full record at `checkpoint.target`.
+2. Merge its completed work, validation, blockers, next actions and reflection into your draft.
+3. Copy the returned target and base revision into a UTF-8 JSON payload.
+4. Save it with `vine checkpoint --file <path>`.
+
+This illustrative payload records a stage with no checks yet. Replace the strings with your actual
+context and work; the destination may be task notes or a free-session journal target:
 
 ```json
 {
-  "target": ".vine/tasks/<id>/notes.md",
-  "base_revision": "<revision of the record you read>",
-  "completed": ["Implemented the relay parser"],
-  "validation": [
-    {"command": "python -m unittest", "result": "12 tests passed", "code_state": "<state at verification time>"}
-  ],
-  "blockers": ["Retry integration remains incomplete"],
-  "next": ["Add a retry integration test"]
+  "target": "<context.checkpoint.target>",
+  "base_revision": "<context.checkpoint.base_revision>",
+  "completed": ["Implemented the requested retry behavior"],
+  "validation": [],
+  "blockers": [],
+  "next": ["Run retry regression checks and review the final change"]
 }
 ```
 
-The installed [checkpoint reference](vine/assets/skills/vine/references/checkpoint.md) defines the
-optional reflection schema. At a meaningful checkpoint, reflect when the work includes a user
-correction, a verified fix or a settled decision; a quiet stage does not need a lesson. Store
-evidence and applicability with candidates, and feedback for rules actually used. Reflection uses
-the existing notes/journal and adds no dependency, database, profile or task ledger.
+When checks have run, each entry in `validation` has this form:
 
-Use the returned journal target for a free session. `validation: []` means checks were not run;
-`blockers: []` means no blockers. The CLI stamps save time and source session. Capture code state
-before the checks and confirm it is unchanged afterward; never attach a new fingerprint to old
-results.
+```json
+{
+  "command": "<actual verification command>",
+  "result": "<observed result and relevant limits>",
+  "code_state": "<full code state at verification time>"
+}
+```
 
-Save after meaningful stages, significant verification or blockers, before task switches,
-compaction or handoff, and before ending a reply with substantive progress. A sudden close
-restores only the last saved checkpoint, not reasoning that never reached disk.
-
-The CLI compares target and full-record revision **inside one short OS lock**, then atomically
-replaces the record. Two writers using the same base cannot both succeed. On conflict, read and
-merge the newer record before retrying; changing only the revision would discard another writer's
-progress. Task checkpoint fields form the latest cumulative handoff, while supporting detail
-stays in notes. Notes are authoritative if a process stops before updating the journal link, and
-an ordinary journal-write error rolls back the notes replacement.
+`validation: []` means no checks ran; `blockers: []` means no blockers. Record completed work or a
+concrete blocker, and keep `next` nonempty, including completion when no implementation work remains.
+The input file is limited to 256 KiB and the serialized payload to 64,000 characters; keep supporting
+detail in task notes. The CLI stamps the source session and save time.
 
 Git fingerprints cover tracked and nonignored project files, excluding `.vine/`. They do not cover
-ignored artifacts, dependencies or external services, and are `unknown` when no reliable
-fingerprint exists. Changed or unknown code state marks saved checks **historical / unverified**.
-A matching state is still an agent's report, not independent test attestation.
+ignored artifacts, dependencies or external services; they are `unknown` when a reliable fingerprint
+cannot be obtained. Confirm the full state is unchanged across your checks. A changed or unknown
+state makes saved validation historical/unverified. Even a matching state remains a reported result,
+not independent test attestation.
+
+Checkpoint target and full-record revision are compared inside one short project OS lock, followed
+by atomic replacement. Two saves using the same base cannot both succeed. On a conflict, reread and
+merge the newer full record before retrying; updating only the revision would discard another
+writer's progress. Notes remain authoritative if a process stops before its journal link is updated.
+
+Optional `reflection` preserves lessons and feedback in the same record. Entries are upserted by
+stable ID; omission does not erase previously saved reflection. If a free-to-task migration finds
+conflicting identities with different content, resolve them before retrying. The
+[checkpoint reference](vine/assets/skills/vine/references/checkpoint.md) is the complete schema and
+save procedure.
+
+## From experience to project rules
+
+Vine separates experience from effective guidance:
+
+1. **Capture experience.** At a meaningful checkpoint, record a useful user correction, verified
+   fix or settled decision as a candidate lesson, with applicability and evidence.
+2. **Evaluate it.** Compare evidence and exceptions with the full current conventions. Validate
+   reusable candidates, retain uncertain ones or reject unsupported ones.
+3. **Propose an operation.** Write an explicit `add`, `revise` or `remove` proposal in notes.
+4. **Apply and archive.** `vine task done` applies configured distillation and archives the task.
+   `vine spec distill <task-id>` runs distillation manually without completing it.
+
+A quiet stage does not need an invented lesson. Candidate statuses are `candidate`, `validated` and
+`rejected`. A validated candidate requires nonempty evidence; storage or validation alone never
+turns it into a formal rule.
+
+<details>
+<summary><b>Example: optional reflection in a checkpoint</b></summary>
+
+Add a `reflection` object alongside the required checkpoint fields. This illustrates a candidate
+that still needs validation; use your actual evidence and exact rule text:
+
+```json
+{
+  "candidates": [
+    {
+      "id": "retry-safe-requests",
+      "trigger": "decision",
+      "lesson": "Retry requests only when their contract permits safe repetition.",
+      "applies_when": "Adding retry behavior to a request client.",
+      "exceptions": "A separate server-enforced idempotency contract can make a write safe to retry.",
+      "evidence": ["The reviewed write endpoint exposes no idempotency key."],
+      "status": "candidate"
+    }
+  ],
+  "feedback": [
+    {
+      "id": "retry-safety-rule",
+      "rule": "3. **Safety First**: Never cut validation at trust boundaries or error handling that prevents data loss.",
+      "outcome": "helpful",
+      "evidence": ["Existing write validation was retained while retry behavior changed."]
+    }
+  ]
+}
+```
+
+Candidate triggers are `correction`, `verified_fix` or `decision`. Rule-use feedback records the
+exact current or historical rule actually used, an outcome of `helpful`, `ineffective` or `outdated`,
+and nonempty evidence. Feedback observes a rule's use; it does not modify the rule.
 
 </details>
 
-<details>
-<summary><b>Rules — how completed work improves conventions</b></summary>
+### Explicit rule maintenance
 
-The agent judges evidence, future reuse, semantic duplicates and conflicts, then writes explicit
-proposals as a fenced `vine-rules` JSON array in notes. Add or revise proposals may cite a
-validated checkpoint candidate; storage by itself never promotes one:
+Put actual operations in a fenced `vine-rules` JSON array in task notes. This syntax example assumes
+the candidate has subsequently been validated and saved in the formal checkpoint:
 
 ```vine-rules
 [
-  {"op": "add", "candidate": "validate-relay-ids", "new": "- Validate relay IDs before writes.", "reason": "Malformed-ID regression tested."},
-  {"op": "revise", "old": "- Retry every request.", "new": "- Retry only idempotent requests.", "reason": "Duplicate writes reproduced."},
-  {"op": "remove", "old": "- Maintain the legacy relay cache.", "reason": "Cache and all callers removed."}
+  {
+    "op": "add",
+    "candidate": "retry-safe-requests",
+    "new": "- Retry requests only when their contract permits safe repetition.",
+    "reason": "Retry failure cases were verified and the rule is reusable in this project."
+  }
 ]
 ```
 
-Include only actual operations. A `candidate` reference is optional for `add` and `revise`. Before
-first applying a linked operation, the CLI requires a validated candidate in the formal checkpoint;
-copied JSON or fenced examples cannot qualify. The working agent evaluates
-the evidence and compares the candidate with the full conventions. Feedback never applies a rule
-change by itself. Use `ineffective` or `outdated` feedback to justify an existing `revise` or
-`remove` operation. `old` matches complete text, including bullets, exactly once.
-Missing, changed or ambiguous targets stop the batch without modifying conventions or completing
-the task. Provenance receipts in conventions identify task and operation and make retries
-idempotent. Already-applied operations are skipped even if their candidate is later rejected;
-retiring an applied rule requires an explicit revise/remove proposal. Removing or revising a rule
-also prevents old tasks without receipts from restoring
-it; a new explicit `add` can restore a retired rule when the decision changes. Reasons and
-evidence remain in archived task notes. There is no semantic similarity engine.
+| Operation | Required fields | Candidate reference |
+| --- | --- | --- |
+| `add` | `op`, `new`, `reason` | Optional |
+| `revise` | `op`, `old`, `new`, `reason` | Optional |
+| `remove` | `op`, `old`, `reason` | Not used |
 
-Existing `## Post-Task Learnings` bullets and `shortcut: <limit>, <when to upgrade>` entries
-remain supported. Write debt markers as standalone lines or list entries in notes or spec;
-parentheses and inline code within the description are preserved. Learning bullets may be
-separated by blank lines and extend to the next level-one or level-two heading. Fenced code,
-blockquotes, indented code and narrative mentions of debt markers are excluded from legacy
-extraction. ADRs require a decision to be hard to reverse, surprising without context
-**and** the result of a real trade-off.
+Before first applying a candidate-linked add/revise, the candidate must exist in the formal
+checkpoint with status `validated`. Copied JSON or fenced examples do not qualify. Direct proposals
+without a candidate remain supported. `old` must match the complete existing rule text, including
+its bullet, exactly once. An invalid reference, missing rule or ambiguous match blocks the batch.
 
-</details>
+The agent judges truth, reuse, semantic duplicates and conflicts; the CLI checks structure,
+references and exact text. Provenance receipts make applied operations repeatable on retry.
+Rejecting a candidate later does not undo an already-applied rule: retirement requires an explicit
+revise/remove operation. Evidence and reasons remain in archived notes.
 
-<details>
-<summary><b>Sessions — how conversations stay independent</b></summary>
+Legacy `## Post-Task Learnings` bullets and standalone `shortcut: <limit>, <when to upgrade>` entries
+remain supported. Do not both hand-write a convention and submit the same proposal for distillation.
+See the [completion reference](vine/assets/skills/vine/references/completion.md) for exact matching,
+retry and legacy-extraction details.
 
-A new conversation selects the task by ID; it does not borrow a previous conversation's
-identity. If an older project reused an ID, the active task takes precedence. Both histories are
-preserved on completion; use the concrete archive path when a historical ID is ambiguous.
+## Supported hosts
 
-If the host exposes no identity, choose one stable ID and consistently use
-`vine --session <id>` before each command. Unidentified shells retain the legacy shared pointer,
-but checkpoints require an identity. Different task bindings stay independent; saves to the same
-task detect conflicts.
+| Host | Installed skills | Context recovery | Conversation identity |
+| --- | --- | --- | --- |
+| Claude Code | `.claude/skills/` plus the shared skill tree | Startup/resume/compaction hooks use the installed reader | Native session ID bridged into shell commands |
+| Codex | `.agents/skills/` | Startup/resume/compaction hooks use the same reader | `CODEX_THREAD_ID` in shell commands |
+| Pi | `.agents/skills/` | Extension asynchronously reads lightweight context before agent runs | Pi session manager ID |
+| Antigravity | `.agents/skills/` and `AGENTS.md` | Agent actively runs context; no automatic startup injection | Exposed host ID or an explicit stable session ID |
 
-</details>
+Vine's generated adapters use `.vine/hooks/`. Host permissions, hook support and project-trust
+settings determine whether automatic hooks execute. `vine platforms` checks configured installation
+markers; it does not prove that a live host ran its hooks.
 
-<details>
-<summary><b>History — optional transcript investigation</b></summary>
+### Claude Code
+
+```bash
+vine init --claude
+```
+
+Vine merges only its hook commands into `.claude/settings.json` and installs Claude's native skill
+copies. If absent, it creates `AGENTS.md` and a `CLAUDE.md` import. Existing entry files are left
+intact. If your own `CLAUDE.md` already exists, incorporate the relevant Vine guidance or add
+`@AGENTS.md` after checking the shared entry file.
+
+### Codex
+
+```bash
+vine init --codex
+```
+
+Vine installs skills in `.agents/skills/` and merges its events into `.codex/hooks.json`. Enable and
+trust the project's hook configuration as required by your Codex host. Shell commands must retain
+the native conversation ID so binding and checkpoints refer to the same conversation.
+
+### Pi
+
+```bash
+vine init --pi
+```
+
+The project-local adapter is `.pi/extensions/vine.js`; shared skills live in `.agents/skills/`.
+Vine can alternatively be loaded as a [Pi package](#pi-package). When both the packaged and local
+extension are configured in the same project, keep one loading path enabled to avoid duplicate
+registration.
+
+| Pi command | Behavior |
+| --- | --- |
+| `/vine` or `/vine status` | Show the current task through the CLI |
+| `/vine list` | List tasks |
+| `/vine start <task-id>` | Bind and start a task |
+| `/vine new <title>` | Dispatch the vine skill to create and scope work |
+| `/vine done [task-id]` | Dispatch the vine skill's completion workflow |
+| `/vine review [scope]` or `/vine-review [scope]` | Dispatch the read-only review skill |
+| `/grill [topic]` | Dispatch the decision workflow |
+
+`/vine` defaults to status. For implementation, invoke the native vine skill, such as `/skill:vine`,
+or ask the agent to use it. Skill dispatch retains your arguments. Requests made while Pi is busy
+queue as native follow-up messages. Context recovery uses the installed standalone reader;
+CLI-backed status/lifecycle commands also need a resolvable Vine package installation.
+
+### Antigravity
+
+```bash
+vine init --antigravity
+```
+
+This integration supplies shared skills and project entry guidance. The agent must actively run
+`vine context` and select the task; Vine does not provide automatic startup injection or an
+Antigravity transcript adapter. Use an explicit stable session identity when no native ID reaches
+the shell.
+
+On Windows, use native PowerShell for lifecycle commands. WSL has its own Python and shell-session
+state; use it only with a configured Vine installation and a stable session bridge.
+
+## Configuration
+
+Edit the existing `.vine/config.json` to change project options, preserving its other fields.
+The main defaults for a new project are:
+
+```json
+{
+  "ponytail_mode": "full",
+  "auto_distill": true,
+  "mem_inject": false,
+  "mem_recent": 3
+}
+```
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `ponytail_mode` | `"full"` | How strongly the agent challenges unnecessary implementation complexity |
+| `auto_distill` | `true` | Apply task lessons/rule proposals during `task done` |
+| `mem_inject` | `false` | Opt into cached transcript snippets in context, without automatic indexing |
+| `mem_recent` | `3` | Recent cached sessions considered for injection: integers `1..10`; `0` and invalid values disable per-session snippets |
+| `platforms` | `[]` before adapter installation | Configured host names, maintained by `init` and `add` |
+| `created_at` | Initialization time | Project creation metadata |
+
+### Ponytail levels
+
+| Level | Agent behavior |
+| --- | --- |
+| `full` | Follow the least-code ladder within the agreed scope |
+| `lite` | Build what was asked; name a materially smaller option when available and let the user choose if it changes scope |
+| `ultra` | Also question complexity whose need is unsupported, resolving the choice before implementing it |
+
+These levels guide the agent; they are not a runtime restriction on edits. Existing accepted scope
+and decisions remain authoritative. Simplification still preserves public success/error contracts,
+trust-boundary validation, side effects and required failure recovery.
+
+With `auto_distill: false`, task completion archives without applying lessons automatically. Use
+`vine spec distill <task-id>` when you want to apply explicit proposals manually. Initialization
+and upgrades preserve explicit existing configuration, conventions and transcript caches.
+
+## Command reference
+
+`vine --help` and `vine <command> --help` show the installed parser. Global options are
+`-v`/`--version`, `--help` and `--session <id>`; place `--session` before the subcommand. The npm
+launcher also accepts the same commands as `vn`.
+
+Angle brackets below mark required values to replace; square brackets mark optional values.
+
+### Project setup and maintenance
+
+| Command | Purpose | Options / values |
+| --- | --- | --- |
+| `vine init` | Initialize or re-enter a project | `--claude`, `--codex`, `--pi`, `--antigravity`, `--all`, `-u`/`--user`, `--force` (overwrites edited managed templates), `-y`/`--yes` |
+| `vine add <platform>` | Add an adapter to an existing project | `claude`, `codex`, `pi`, `antigravity`, `all` |
+| `vine platforms` | Show configured adapters and their entry markers | `--json` |
+| `vine update` | Refresh managed files after upgrading the CLI | `--dry-run`, `-f`/`--force`, `-s`/`--skip-all`, `-n`/`--create-new` |
+| `vine uninstall` | Remove project integration assets | `--dry-run`, `--keep-state`, `-y`/`--yes` |
+
+### Tasks
+
+| Command | Purpose | Options |
+| --- | --- | --- |
+| `vine task new "<title>"` | Create a planning task and normally bind the conversation | `--slug <slug>`, `--desc "<description>"`, `--no-activate` |
+| `vine task start <id>` | Bind this conversation and move the task to active | Exact ID or matching partial slug |
+| `vine task list` | List current tasks | `-a`/`--all` includes archived tasks |
+| `vine task status` | Show this conversation's bound task and spec excerpt | — |
+| `vine task done [id]` | Complete, optionally distill and archive | Defaults to the bound task |
+| `vine task archive <id>` | Archive an already-completed task | For older completed-but-unarchived records |
+
+### Context, handoff and review
+
+| Command | Purpose | Options |
+| --- | --- | --- |
+| `vine context` | Read formal project context and unfinished work | `--query "<keywords/path>"`, `--json` |
+| `vine checkpoint --file <json>` | Save a cumulative handoff with conflict checking | UTF-8 file up to 256 KiB; payload up to 64,000 characters |
+| `vine review` | Print the authoritative review protocol | Perform inspection through the agent's review skill |
+
+### Living specifications
+
+| Command | Purpose | Options |
+| --- | --- | --- |
+| `vine spec show [category]` | Read specification files | `all` (default), `conventions`, `architecture`, `glossary` |
+| `vine spec term "<term>" "<definition>"` | Add or update vocabulary | `--context "<context>"` |
+| `vine spec adr "<title>"` | Record a qualifying architectural decision | Required: `--context`, `--decision`, `--consequences`, each with text |
+| `vine spec distill <id>` | Apply a task's lessons/rule proposals manually | Does not complete or archive the task |
+
+For example, a glossary command supplies both the term and its definition:
+
+```bash
+vine spec term "Idempotent request" "Repeating the same request has the same intended effect."
+```
+
+An ADR supplies all three required sections. Record one only when the decision meets the criteria
+under [project records](#project-records):
+
+```bash
+vine spec adr "Persist durable jobs" --context "Jobs must survive process restarts." --decision "Store pending jobs in the existing durable store." --consequences "Recovery becomes reliable; storage migrations become part of the maintenance contract."
+```
+
+### Optional transcript investigation
+
+| Command | Purpose | Options |
+| --- | --- | --- |
+| `vine mem list` | List recent project sessions | `-n`/`--limit` (default 10), `--json` |
+| `vine mem search "<query>"` | Search transcript text, case-insensitively | `-n`/`--limit` (default 20), `--source` (repeatable), `-a`/`--all`, `--json` |
+| `vine mem show <session>` | Read a session by ID, prefix, list index or transcript path | `-n`/`--limit` (default 40 messages), `--width` (default 400), `--json` |
+| `vine mem sources` | Show detected transcript roots and indexing scope | `--json` |
+| `vine mem refresh` | Explicitly refresh the transcript index | `--full`, `--json` |
 
 ```bash
 vine mem list
-vine mem search "why retry was disabled"
-vine mem show <session>
+vine mem search "why retry was disabled" --source codex
+vine mem show <session-id>
 vine mem sources
 vine mem refresh --full
 ```
 
-Chat caches are investigative aids, not formal memory. New projects default to
-`mem_inject: false`. Python startup, Pi startup and normal CLI commands **never refresh
-transcript indexes**. Explicit mem commands retain discovery and search; existing
-`mem_inject: true` opts into cached snippets without auto-refresh. Upgrades preserve explicit
-configuration and caches. Missing caches or inaccessible host chat directories cannot block
-formal project-context recovery.
+Transcripts are investigative evidence, not formal project memory. Supported transcript sources
+are Claude Code, Codex and Pi; Antigravity has no transcript adapter. Queries default to this
+project; `mem search --all` explicitly searches across projects, and `--source` selects a host.
 
-History queries discover files afresh, so newer sessions cannot remain hidden behind an old
-directory prefix. Recorded project paths are checked before assigning parsing slots, so similarly
-named neighboring projects cannot use this project's budget. Transcript parsing stays bounded;
-`vine mem list` reports deferred work, and
-`vine mem refresh --full` processes all remaining records.
+Ordinary startup, Python/Pi recovery and normal CLI commands never refresh transcript indexes.
+Explicit history queries perform discovery and may update the local cache. Parsing is bounded;
+`mem list` reports deferred indexing, and `mem refresh --full` processes the remaining history.
+With `mem_inject: true`, context can include existing cached snippets without refreshing them.
+Missing caches or inaccessible chat directories do not block formal context recovery.
 
-</details>
+## Upgrades and removal
 
-<details>
-<summary><b>Installation — upgrades, conflicts and uninstall</b></summary>
+Upgrade the installed package, then refresh each project's managed assets:
 
 ```bash
-vine platforms
+npm install -g vine-harness@latest
 vine update --dry-run
-vine update                 # Refresh unedited templates; report conflicts
-vine update -f              # Explicitly overwrite edited managed templates
-vine update -s              # Skip existing files
-vine update -n              # Write .new beside conflicts
-vine uninstall --dry-run
+vine update
+```
+
+For a Python source installation, update your checkout and reinstall it as appropriate, then run
+`vine update` in the managed project. Updating the package alone does not refresh copied project
+skills and hooks.
+
+| Update mode | Managed template behavior |
+| --- | --- |
+| Default | Refresh unchanged managed files; leave edits intact and report conflicts |
+| `-f` / `--force` | Explicitly overwrite edited managed templates |
+| `-s` / `--skip-all` | Create missing managed templates and skip existing ones |
+| `-n` / `--create-new` | Write a `.new` copy beside conflicts for manual merging |
+| `--dry-run` | Preview managed asset changes; legacy local-state migration may run first |
+
+The dry-run preview does not apply managed template replacements or removals. On an older layout,
+the CLI may first move `developer` and `active_task` values out of `.vine/config.json` into local
+identity/pointer files. This one-time preparation also applies to `uninstall --dry-run`.
+
+Vine tracks managed template hashes and merges only its commands into shared hook settings,
+preserving unrelated commands and group metadata. Edited retired files and unknown legacy files
+remain in place. An edited existing `.new` copy is kept and reported; merge or move it before retrying.
+Existing `AGENTS.md` remains user-owned, so incorporate new entry guidance yourself. `init --force`
+overwrites edited managed skills, hook scripts and the Pi extension. Task records, specs, explicit
+configuration and existing `AGENTS.md` / `CLAUDE.md` are retained. Use `update -n` to merge template
+customizations, or keep a copy before deliberately forcing their replacement.
+
+To remove the project's integration while retaining its task/spec records:
+
+```bash
+vine uninstall --dry-run --keep-state
 vine uninstall -y --keep-state
 ```
 
-Vine tracks template hashes and merges only its hook entries into shared settings, preserving
-other commands even when they share a hook group. Edited retired files and unknown legacy files
-stay in place across repeated upgrades. An edited `.new` copy is reported as a conflict and kept.
-An existing
-`AGENTS.md` is left untouched by upgrades; incorporate new entry guidance yourself.
-`init --force` refreshes generated files while retaining configuration and records. Uninstall
-retains edited templates. Omitting `--keep-state` removes `.vine/` and its records unless edited
-managed files inside it require the directory to be kept; the command reports that outcome.
+Omitting `--keep-state` removes `.vine/` and its records, unless edited managed files inside require
+the directory to be retained. The command reports what it removes and keeps, and retains edited
+managed templates. Project uninstallation is separate from removing the global CLI package with
+`npm uninstall -g vine-harness`.
 
-Developer identity, session pointers, locks, package pointers and optional caches are local
-state. Formal records stay in the project; apply your repository's version-control policy. This
-repository ignores `.vine/`, so its local task records are not committed.
+## Troubleshooting
 
-</details>
+| Symptom | What to check / do |
+| --- | --- |
+| Python runtime not found | Install Python 3.9+ and check PATH. The npm launcher uses `python` on Windows and `python3` elsewhere, or the executable selected by `PYTHON`. |
+| `vine` command not found | Check the npm/pip executable directory on PATH, or use `npx vine-harness` / `python -m vine` through your chosen installation. |
+| No Vine project found | Change into the intended project, or initialize its root. Discovery uses the nearest ancestor `.vine/`. |
+| New window shows no bound task | Run `vine task list`, then `vine task start <id>` using the new conversation's own identity. |
+| Checkpoint requires a session | Confirm the host's ID reaches the shell, or consistently use `vine --session <your-id>` in that terminal. |
+| Checkpoint revision conflict | Read the latest full record, merge both writers' progress, obtain fresh context and retry with the merged payload. |
+| Saved verification is historical | Run checks against the final code with full context before and after; keep the original state on older results. |
+| Skills or automatic context are missing | Check `vine platforms`, refresh with `vine update`, restart the host and inspect its hook/trust settings and entry-file imports. |
+| Update reports edited files | Review the conflicts; use `-n` for a merge copy or `-f` when you intend to replace the managed content. |
+| `vine review` only displays text | Use the agent's review skill, or Pi's `/vine review` / `/vine-review`, to execute the inspection. |
+| History is missing or incomplete | Check `vine mem sources`; use `vine mem refresh --full` for explicit indexing. Formal records remain the recovery source. |
+| Cached snippets disappear | Check `mem_inject: true` and an integer `mem_recent` in `1..10`; `0` and invalid values disable snippet injection. |
+| Pi CLI commands cannot locate Vine | Verify the package installation and run `vine update` to refresh the copied adapter's package-location pointer. |
 
-## 中文说明
-
-Vine 面向 Claude Code、Codex、Pi、Antigravity，前三者是主要目标。它保留 Trellis 的生命周期与
-恢复思路，用 grill 的决策询问和 Ponytail 的最小实现约束组织技能。正式记忆只保存在项目目录内，
-不需要模型服务、全局配置或个人记忆数据库。
-
-实现完成后，vine 技能在最终验证前对本任务差异执行简化自检：按契约复用已有代码，保持高内聚、
-低耦合和清晰可读，保留行为与安全边界。review 共用检查标准并保持只读。已有项目的自定规范不会
-被初始化或升级覆盖，规则修改仍走显式提案与任务完成流程。
-
-明确请求 review，或改动涉及安全/信任边界、持久化写入、公开契约、并发、跨模块依赖与职责时，必须在
-`vine task done` 前完成审查；高风险优先独立只读审查。低风险局部改动、文档纠错和格式调整可在 notes
-记录具体理由后略过完整审查。阻断发现回到实现，修复后重跑相关验证并复查最终版本。CLI 在完成前提示
-此政策，不会调用模型或验证是否已审查；具体判断标准见[review 技能](vine/assets/skills/review/SKILL.md#when-review-is-required)。
+To select a Python executable explicitly:
 
 ```bash
-npm install -g vine-harness
-vine init --claude --codex --pi -u alice
-vine context
+# macOS / Linux
+export PYTHON=/path/to/python3
 ```
 
-1. 启动或压缩后复用本轮宿主已注入的最新上下文，否则执行 `vine context`；没有绑定任务也能看到项目概况。
-2. 识别匹配任务并读取完整规范与记录；已绑定的 active 任务直接继续，需要选择任务或进入实施时才执行 `vine task start <id>`。仅在候选无法区分时询问。
-3. 阶段完成、关键验证/阻塞、切换任务、准备交接和有实质进展的回复结束前，用 checkpoint 保存。遇到用户纠正、已验证修复或已确定决策时，可按需写入 reflection；没有可复用经验时不必强行生成。
-4. 自动恢复使用轻量上下文；验证前后运行完整 `vine context --json`，记录对应代码状态，旧结果不能冒充当前验证。
-5. 启动摘要缺少相关规则时使用 `vine context --query "<关键词/路径>"`；未指定查询时，以当前任务标题、spec 和下一步作为相关词。
-6. 在 notes 提议规则新增、修订或移除。add/revise 可选关联 candidate；首次应用关联提案时，候选必须在正式 checkpoint 中且为 validated。无候选的直接提案继续有效。由 `vine task done` 校验应用并归档，冲突时保持任务可重试。
+```powershell
+# Windows PowerShell
+$env:PYTHON = "C:\Path\To\Python\python.exe"
+```
 
-任务状态只在 `task.json`，目标与验收在 `spec.md`，执行交接在 `notes.md`，journal 保存自由会话
-或结果链接。自由会话转任务后详情迁入 notes。并发写入在短锁内检查版本，突然关闭只能恢复最近一次
-落盘内容。
+The value is the executable path, not a shell command with additional arguments. For host-specific
+issues, include your CLI version, selected adapters, operating system, relevant command output and
+a minimal reproduction when opening an [issue](https://github.com/F12tcl/vine/issues).
 
-reflection 与任务 notes 或自由会话 journal 一起保存，记录 evidence、适用场景、例外及规则使用反馈；
-它不增加数据库、用户 profile 或任务账本。查询和恢复出的 candidate 仍是证据，不能直接覆盖
-`.vine/spec/conventions.md`。
-已执行提案凭回执跳过重试；候选后来变为 rejected 不会自动撤销规则，撤销仍使用显式 revise/remove。
+## How the project is organized
 
-前三个平台共享安装到项目中的读取实现。Antigravity 由规则要求代理主动读取，尚无自动启动注入。
-`vine mem` 只用于历史追溯，默认关闭摘要注入，普通命令和启动不再刷新索引；升级保留显式配置和旧缓存。
+Vine has a Python engine, a small npm launcher and installable host assets. The CLI and startup
+adapters share the installed context reader; checkpoint validation and file/session safety use
+shared helpers rather than separate implementations for each host.
+
+| Source | Responsibility |
+| --- | --- |
+| [bin/vine.js](bin/vine.js) | npm `vine` / `vn` launcher and Python process forwarding |
+| [vine/cli.py](vine/cli.py) | CLI parser, commands and user-facing output |
+| [vine/core.py](vine/core.py) | Project discovery, tasks, specifications and lifecycle operations |
+| [vine/hooks.py](vine/hooks.py) | Shared installation, refresh and removal entry points |
+| [vine/platforms.py](vine/platforms.py) | Host definitions, native paths and hook-setting merges |
+| [vine/managed.py](vine/managed.py) | Managed asset ownership, update conflicts and uninstall behavior |
+| [vine/distill.py](vine/distill.py) | Explicit rule proposals, provenance and legacy lesson extraction |
+| [vine/mem.py](vine/mem.py) | Optional transcript discovery, parsing, caching and search |
+| [vine/assets/hooks/](vine/assets/hooks/) | Standalone context reader, record validation, atomic writes and session/lock helpers |
+| [vine/assets/skills/](vine/assets/skills/) | Three skill protocols and shared workflow references |
+| [vine/assets/pi-extension.js](vine/assets/pi-extension.js) | Pi context injection, session binding and command dispatch |
+| [tests/](tests/) | Python regressions and Pi extension tests |
+| [package.json](package.json) / [pyproject.toml](pyproject.toml) | Distribution metadata, entry points and bundled asset declarations |
+
+Installable source templates live in `vine/assets/`. Root `AGENTS.md`, `CLAUDE.md`, `.agents/skills/`
+and host configuration are generated local copies in this repository. Edit the source templates
+and refresh managed copies, including each skill's relative `references/` files.
 
 ## Contributing
 
-Run the suite with `npm test` (Python 3.9+ and Node 16+) before opening a pull request.
-Installable templates live in `vine/assets/`; the root `AGENTS.md`, `CLAUDE.md` and
-`.agents/skills/` are generated copies and stay untracked. Skill entrypoints and their linked
-`references/` files ship and install together; edit the source assets, then refresh managed copies.
+Bug reports, focused fixes and documentation improvements are welcome through
+[issues](https://github.com/F12tcl/vine/issues) and [pull requests](https://github.com/F12tcl/vine/pulls).
+Describe the concrete behavior, expected result and a reproducible case.
 
-## License
+For development, use Python 3.9+ and a current Node.js LTS with the built-in test runner.
+The npm test script invokes `python`; use an environment where that command selects the intended
+interpreter.
 
-MIT. Design inspirations: [Trellis](https://github.com/mindfold-ai/Trellis),
-[grill-with-docs](https://github.com/mattpocock/skills/tree/main/skills/engineering/grill-with-docs),
-[Ponytail](https://github.com/DietrichGebert/ponytail),
-[pi-simplify](https://pi.dev/packages/pi-simplify).
+```bash
+git clone https://github.com/F12tcl/vine.git
+cd vine
+python -m pip install -e .
+npm test
+```
+
+`npm test` runs both suites. They can also be run separately:
+
+```bash
+python -m unittest discover -s tests -p "test_*.py"
+npm run test:pi
+```
+
+Run relevant checks for the change; runtime and integration changes should pass the full suite.
+Documentation changes should verify links, CLI syntax and runnable examples. Pi tests use a stubbed
+host and do not replace live acceptance for changes to the host contract. Skill changes should
+verify both source and installed relative links, and package contents:
+
+```bash
+npm pack --dry-run
+```
+
+Keep changes within the requested scope, preserve trust-boundary validation and required failure
+recovery, and include meaningful regressions for changed logic. Follow the project's full architecture and engineering
+records when working in a Vine-enabled checkout.
+
+## 中文说明
+
+### Vine 是什么
+
+Vine 是面向 **Claude Code、Codex、Pi 和 Antigravity** 的项目级代理工作框架。它把需求澄清、
+任务生命周期、最小实现、代码审查、阶段交接和经验沉淀串成一个可恢复的工作流。
+
+任务不再只存在于聊天记录中：目标、验收、已完成工作、验证结果、阻塞和下一步都保存在项目文件里。
+换窗口、压缩上下文或切换代理宿主时，可以从这些记录继续。
+
+**代理负责调查、判断和执行，CLI 负责组装上下文、校验和保存记录。** Python 引擎运行时使用标准库；
+Vine 本身不调用模型。模型和工具能力来自你已经使用的编程代理。
+
+适合持续开发、容易中断的任务、多窗口协作，以及希望积累项目规范的个人或团队。只使用一种代理也可以；
+小改动可以保存在自由会话 checkpoint 中，不必为了保存进展创建任务。
+
+### 安装与首次使用
+
+需要 **Python 3.9+**；npm 启动器还需要 **Node 16+**。代理宿主自身可能要求更新的运行环境。
+
+```bash
+npm install -g vine-harness
+cd path/to/your-project
+vine init --codex -u alice
+vine context
+```
+
+把路径替换成目标项目根目录。只启用你需要的平台，或者使用 `--all`：
+
+```bash
+vine init --claude --codex --pi -u alice
+# 或者启用全部平台：
+vine init --all -u alice
+```
+
+未提供平台参数时，Vine 根据已有平台入口文件检测；没有检测到时安装四个平台。普通 `init` 会识别最近的
+已有 `.vine/` 项目。初始化和 `init --force` 应在你希望管理的项目根目录执行。
+`init --force` 会覆盖编辑过的托管技能、hook 脚本和 Pi 扩展。常规刷新先预览 `vine update --dry-run`，
+用 `vine update -n` 合并模板定制；明确强制替换前保留修改副本，详见[升级与卸载](#upgrades-and-removal)。
+
+npm 包自带 Python 代码和资源，不需要额外执行 pip 安装，但仍需本机安装 Python。`vine` 与 `vn` 都可以
+调用 npm 启动器。也可使用 `npx vine-harness context`；源码安装使用 `python -m pip install -e .`，
+随后调用 `vine` 或 `python -m vine`。Pi 包安装命令是 `pi install npm:vine-harness`，加载方式见
+[平台支持](#supported-hosts)。
+
+初始化后，在项目中打开或重启代理宿主，让它发现技能和适配器。已有 `AGENTS.md` / `CLAUDE.md` 不会被
+覆盖；需要自行合并入口指导，Claude 可在检查内容后用 `@AGENTS.md` 导入。
+
+### 从需求到完成
+
+```bash
+vine task new "增加安全重试" --desc "只对允许安全重复的请求重试。"
+vine task list
+vine task start <task-id>
+vine context
+```
+
+将 `<task-id>` 替换为创建时打印的 ID。`task new` 创建 **planning** 任务，默认绑定当前会话；
+`task start <id>` 才进入 **active**。已绑定的 active 任务直接继续，不重复启动。
+完成时 `task.json` 状态写为 **done**，记录移入归档；`task list --all` 将归档记录显示为 `archived`。
+
+1. **恢复与选任务。** 启动或压缩后复用本轮宿主注入的最新 Vine 上下文，否则执行 `vine context`。
+   无任务绑定也能看到项目进展；选中任务后刷新上下文，读取完整 conventions、相关架构、spec 和 notes。
+2. **明确范围与验收。** 不确定的目标、行为和取舍交给 grill；代码、调用方、测试和配置中的事实由代理先调查。
+   已经清楚并授权的实现可以直接开始，已接受的决定不重复询问。
+3. **完成最小实现。** 先找已有实现并按契约复用，再考虑标准库、已有依赖和最少必要代码。保留信任边界校验、
+   防止数据丢失的错误处理、安全和可访问性，为改动的非平凡逻辑提供有意义的测试。
+4. **简化并验证。** 实现后只检查本任务的差异，保持高内聚、低耦合和清晰可读。验证前后运行完整
+   `vine context --json`，保存真实命令、结果和对应代码状态；修改后的代码不能沿用旧结果冒充当前验证。
+5. **按风险审查并保存。** 必须审查的变更先完成 review；低风险略过时在 notes 写具体理由。
+   阻断发现必须修复、重验并复查。准备交接 JSON 后用 `vine checkpoint --file .vine/handoff.json` 保存。
+6. **满足验收后完成。** 收集本任务的限制、候选经验和规则反馈，判断是否需要显式规则提案；保存最终 checkpoint，
+   执行 `vine task done`。默认提炼有效规则并归档到 `.vine/archive/<YYYY-MM>/`。未完成工作保留 active 和下一步。
+
+阶段完成、关键验证或阻塞、切换任务、压缩、交接，以及有实质进展的回复结束前都要保存 checkpoint。
+突然关闭只能恢复最近一次落盘的进展。`task done` 的成功输出并不证明测试和审查已经执行。
+
+### 三个技能各自负责什么
+
+| 技能 | 职责 |
+| --- | --- |
+| [grill](vine/assets/skills/grill/SKILL.md) | 用事实支持需求与设计决策；按独立问题分轮询问，记录已确定范围、术语和必要决策 |
+| [vine](vine/assets/skills/vine/SKILL.md) | 实现与恢复工作；最小实现、差异自检、验证、交接和完成闭环 |
+| [review](vine/assets/skills/review/SKILL.md) | 只读审查差异、分支、PR、组件或整个项目；追踪调用链，报告有具体案例的缺陷和最小修复 |
+
+通过宿主的技能选择器或直接要求代理使用对应技能。Pi 的 `/vine` 默认显示状态；实现可以使用原生
+`/skill:vine`。`/grill`、`/vine review` 和 `/vine-review` 会把相应技能交给代理执行，繁忙时排入原生后续消息。
+终端里的 `vine review` 只打印审查协议。
+
+### 高内聚、低耦合与简化自检
+
+- **按契约复用：** 行为、校验、错误和状态语义一致时复用已有实现；契约不同的逻辑不强塞进带模式开关的通用封装。
+- **高内聚：** 同一职责的逻辑放在一起；只有无关职责造成具体修改或测试问题时才拆分。
+- **低耦合：** 通过既有模块接口和依赖方向协作，避免访问私有状态、循环依赖和不必要的转发包装。
+- **适度防御：** 在信任边界校验，内部信任调用方、校验器或不变量已确立的契约，减少未发生变化的值上的重复检查。
+  类型标注不能替代外部输入校验；防御分支应有具体可达的失败场景和明确处理方式，避免用默认值或吞异常掩盖契约错误。
+  保留公开错误、约定默认值、可选输入和真实失败恢复；可变或共享状态可能变化时，在使用前重新校验。
+- **清晰优先：** 减少重复、嵌套和含糊命名，保留有价值的抽象、意图注释、行为和失败恢复。
+
+简化在实现完成后、最终验证前执行，范围限于本任务改动。需要更大范围的重构另行记录范围和验收，
+不会为减少行数牺牲已要求的功能。review 使用同一套标准，但审查代理不修改实现。
+
+### review 什么时候必须执行
+
+明确要求 review，或者实际变更涉及以下任一项时，必须在宣告实现完成和 `vine task done` 前审查：
+安全/信任边界、持久化写入、公开接口与配置/数据格式、并发、跨模块依赖与职责。
+
+没有这些条件的低风险局部改动、文档纠错和格式调整，可以记录具体理由后略过完整 review。
+改变公开契约或代理政策的文档仍可能需要审查。高风险变更在可行时优先独立只读审查。
+阻断结论保持任务未完成，修复后重新自检、运行相关验证并复查最终版本。CLI 提示政策，不会自动调用
+审查模型，也不会验证代理是否遵循政策。详细标准见
+[review 协议](vine/assets/skills/review/SKILL.md#when-review-is-required)。
+
+### 正式记录保存在哪里
+
+| 信息 | 唯一正式来源 |
+| --- | --- |
+| 项目目的与用法 | `README.md` |
+| 架构、模块与边界 | `.vine/spec/architecture.md` |
+| 工程规则、可复用经验与已知债务 | `.vine/spec/conventions.md` |
+| 领域术语 | `.vine/spec/glossary.md` |
+| 符合条件的架构决策 | `.vine/spec/adr/` |
+| 任务状态 | 任务 `task.json` |
+| 目标、范围、验收 | 任务 `spec.md` |
+| 完成内容、验证、阻塞、下一步、reflection | 任务 `notes.md` |
+| 跨任务导航与自由会话交接 | `.vine/workspace/journal.md` |
+
+有 notes 时，journal 只保存结果句和链接。自由会话创建或选中任务后，详细交接迁入 notes。
+术语和 ADR 在有实际内容时才创建；ADR 必须同时满足难以逆转、缺乏上下文时令人意外、真实取舍三项条件。
+
+正式记录位于项目中，但是否提交 Git 由仓库策略决定。需要跨机器恢复时，应明确提交或转移 specs、tasks
+和归档 notes；开发者身份、会话指针、锁、安装位置指针和缓存保持本地。Vine 自身仓库忽略 `.vine/`
+和生成的宿主副本，克隆源码不会自动带上这里的本地任务记录。
+
+### 上下文、身份与交接
+
+```bash
+vine context
+vine context --query "锁 checkpoint"
+vine context --json
+```
+
+上下文只读取最近 `.vine/` 项目的正式记录，不绑定任务、不迁移交接、不刷新聊天索引、不调用模型。
+摘要总预算为 18,000 字符，优先当前任务和规范，阻塞与下一步先于完成历史。省略提示和源文件路径帮助
+定位完整内容；没有指定查询时，按当前任务标题、spec 和下一步选择相关规范。
+
+自动恢复是轻量读取，代码指纹标为未知、旧验证标为未验证。完整 JSON 提供 `code_state` 和
+`checkpoint.target` / `checkpoint.base_revision`；验证前后及准备保存时使用完整读取。
+Git 指纹不覆盖 `.vine/`、忽略文件、依赖和外部服务，指纹一致也不证明命令确实执行。
+
+各会话保持独立身份和任务绑定，新窗口用自己的身份选择已有任务。普通终端没有宿主身份时，
+为该会话选定稳定 ID，并一致添加前缀：
+
+```bash
+vine --session retry-work task start <task-id>
+vine --session retry-work context --json
+vine --session retry-work checkpoint --file .vine/handoff.json
+```
+
+未识别身份的旧式 shell 共享兼容指针，checkpoint 要求明确身份。两个会话可以分别绑定任务；
+对同一任务的保存则检查记录版本。
+
+准备 checkpoint 时先读最新完整目标记录，合并完成内容、验证、阻塞、下一步和已有 reflection，
+再使用本次上下文返回的 target 与 base revision。JSON 为 UTF-8，文件最大 256 KiB，序列化内容最多
+64,000 字符；至少记录完成内容或具体阻塞。`validation: []` 表示没有运行检查，`next` 必须非空。
+示例和字段说明见[交接与验证](#checkpoints-and-verification)。
+
+并发冲突时重新读取并合并两边进展，再重试；不能只替换版本号强行覆盖。突然中断时 notes 是已保存进展的
+正式来源，journal 负责导航。
+
+### 经验怎样变成规则
+
+reflection 随 notes 或自由会话 journal 保存，记录纠正、已验证修复或确定决策的候选经验，以及规则使用反馈。
+候选状态是 `candidate`、`validated`、`rejected`；validated 必须有证据。反馈包含实际使用的完整原规则文本、
+`helpful` / `ineffective` / `outdated` 和证据。
+
+候选与反馈都是经验材料。代理判断真实性、适用范围、例外和语义重复，再在 notes 的 `vine-rules` JSON 数组中
+提出 `add`、`revise`、`remove`。add/revise 可选关联候选；首次应用关联提案时，候选必须已经在正式 checkpoint
+中保存为 validated。无候选的直接提案仍然有效，复制的示例 JSON 不算正式候选。
+
+CLI 校验结构、候选引用和完整旧文本的唯一精确匹配，通过后记录来源回执并应用规则。已应用操作重试时跳过；
+候选后来被拒绝不会撤销已生效规则，撤销仍需显式 revise/remove。完整说明见
+[经验与规则维护](#from-experience-to-project-rules)。
+
+默认 `vine task done` 提炼后归档；关闭 `auto_distill` 时只完成归档，可用 `vine spec distill <id>` 手动提炼。
+不手工改完 conventions 又提交相同提案，避免重复沉淀。
+
+### 平台、配置与常用命令
+
+| 平台 | 恢复方式与边界 |
+| --- | --- |
+| Claude Code | `.claude/skills/` 和启动钩子；原生 session ID 桥接到 shell |
+| Codex | `.agents/skills/` 和启动钩子；shell 使用 `CODEX_THREAD_ID`，钩子需满足宿主信任设置 |
+| Pi | `.agents/skills/` 和扩展；代理运行前异步读上下文，绑定 session manager ID |
+| Antigravity | 共享技能和入口规则；代理主动读取，无自动注入和 transcript 适配器 |
+
+`vine platforms` 检查安装入口，不证明真实宿主已执行钩子。Windows 使用原生 PowerShell；
+WSL 需要独立配置 Python、Vine 和稳定会话桥接。Pi 的包扩展与项目副本同时存在时，应只启用一种加载路径。
+
+修改已有 `.vine/config.json`，保留其余字段。常用默认值：
+
+| 配置 | 默认值 | 用途 |
+| --- | --- | --- |
+| `ponytail_mode` | `full` | full 按最小实现阶梯工作；lite 提出更小选项；ultra 也质疑缺乏需求依据的复杂度 |
+| `auto_distill` | `true` | 完成时应用经验与规则提案 |
+| `mem_inject` | `false` | 是否注入已有聊天缓存摘要，不自动刷新索引 |
+| `mem_recent` | `3` | 近期缓存会话数量，有效整数 `1..10`；`0` 及其他无效值关闭逐会话摘要注入 |
+
+lite/ultra 涉及范围调整时先解决选择，不静默删减已经接受的需求。初始化和升级保留显式配置与已有自定规范。
+
+| 目的 | 命令 |
+| --- | --- |
+| 初始化 / 增加宿主 | `vine init --codex`、`vine add pi`；`init --force` 会覆盖编辑过的托管模板 |
+| 检查宿主 | `vine platforms` |
+| 创建 / 进入任务 | `vine task new "标题"`、`vine task start <id>` |
+| 查看任务 / 状态 | `vine task list`、`vine task status` |
+| 完成 / 查看归档 | `vine task done [id]`、`vine task list --all` |
+| 归档旧的已完成任务 | `vine task archive <id>` |
+| 恢复 / 查询规则 | `vine context`、`vine context --query "关键词或路径"` |
+| 保存交接 | `vine checkpoint --file <json>` |
+| 查看规范 / 维护术语 | `vine spec show`、`vine spec term "术语" "定义"` |
+| 架构决策 / 手动提炼 | `vine spec adr`、`vine spec distill <id>` |
+| 打印审查协议 | `vine review` |
+| 历史追溯 | `vine mem list/search/show/sources/refresh` |
+| 更新 / 卸载项目集成 | `vine update`、`vine uninstall` |
+
+完整参数、必填文本和可执行示例见[命令参考](#command-reference)；`vine spec adr` 必须提供
+`--context`、`--decision`、`--consequences`。`--session` 放在主命令与子命令之间。
+
+`vine mem` 是可选历史调查工具，支持 Claude Code、Codex 和 Pi。普通启动和命令不刷新聊天索引；
+显式查询会发现并可能更新缓存，`vine mem refresh --full` 可处理剩余历史。缓存缺失不影响正式上下文恢复。
+
+### 升级、排查与参与开发
+
+```bash
+npm install -g vine-harness@latest
+vine update --dry-run
+vine update
+```
+
+默认更新未修改的托管模板，已编辑内容报告冲突并保留；`-n` 生成 `.new` 供手动合并，`-f` 明确覆盖，
+`-s` 跳过已有托管模板。更新只合并 Vine 自己的钩子命令，保留其他钩子与设置。
+
+`--dry-run` 预览托管模板替换和移除；旧布局项目可能先将 config 中的 `developer` / `active_task`
+迁入本地身份和指针文件，`uninstall --dry-run` 也会执行这项一次性准备。
+`init --force` 会覆盖已编辑的技能、hook 和 Pi 扩展，但保留任务、spec、显式配置及已有入口文件。
+需要保留模板定制时使用 `update -n` 合并，强制替换前保存修改副本。
+
+保留任务规范和历史再移除项目适配器：
+
+```bash
+vine uninstall --dry-run --keep-state
+vine uninstall -y --keep-state
+```
+
+不带 `--keep-state` 会删除 `.vine/` 记录，除非其中有编辑过的托管文件需要保留，CLI 会报告结果。
+卸载项目集成与 `npm uninstall -g vine-harness` 移除全局命令是两步独立操作。
+
+找不到 Python 时检查 PATH 或设置 `PYTHON` 为解释器可执行文件路径。新窗口没有任务先查列表再选择；
+没有自动上下文时检查入口指导、宿主信任与钩子配置；版本冲突合并最新记录后重试；旧验证应按最终代码重跑。
+具体问题见[排障表](#troubleshooting)。
+
+源码职责见[项目结构](#how-the-project-is-organized)。安装模板应修改 `vine/assets/`，包含技能的相对引用资源，
+再刷新生成副本。开发使用 Python 3.9+ 和支持内置测试运行器的当前 Node LTS：
+
+```bash
+python -m pip install -e .
+npm test
+npm pack --dry-run
+```
+
+`npm test` 运行 Python 和 Pi 扩展测试；文档改动校验链接、命令和示例。Pi 测试使用模拟宿主，
+涉及真实宿主契约的改动仍需实际验收。欢迎提交可复现问题、聚焦修复和文档改进。
+
+## License and acknowledgements
+
+Vine is released under the [MIT License](LICENSE).
+
+Its workflow draws on:
+
+- [Trellis](https://github.com/mindfold-ai/Trellis) for lifecycle and project recovery ideas.
+- [grill-with-docs](https://github.com/mattpocock/skills/tree/main/skills/engineering/grill-with-docs)
+  for evidence-based decision rounds and living records.
+- [Ponytail](https://github.com/DietrichGebert/ponytail) for pragmatic minimal implementation.
+- [pi-simplify](https://pi.dev/packages/pi-simplify) for focused simplification, combined with
+  Vine's compatible reuse, high-cohesion and low-coupling checks.

@@ -63,7 +63,9 @@ When notes exist, journal stores only a result sentence and link. Chat history i
 6. **Minimum code that works.**
 
 Before editing, read the full conventions and relevant specs; grep affected callers, tests, fixtures,
-config and exports. Complete the whole change and preserve validation/error handling in moved code.
+config and exports. Complete the whole change and preserve public contracts, trust-boundary
+validation and required failure recovery in moved code. Follow the vine skill's shared checks
+for internal contracts and defensive code.
 
 ### Levels
 `ponytail_mode` in `.vine/config.json`: `full` (default), `lite` (build what was asked; name the

@@ -7,7 +7,7 @@ below applies only while implementing an authorized change.
 ## Checks
 
 - **Reuse by contract:** search existing implementations, exports, callers and tests before
-  duplicating logic. Reuse when behavior, validation, errors and state semantics match. Keep
+  duplicating logic. Reuse when behavior, validation/error contracts and state semantics match. Keep
   differing contracts separate rather than forcing them into a helper with mode flags.
 - **High cohesion:** keep logic serving the same responsibility together. Split unrelated
   responsibilities when they cause a concrete change or testing problem, not to shorten a function.
@@ -15,8 +15,15 @@ below applies only while implementing an authorized change.
   into another module's private state or introducing cycles and unnecessary forwarding wrappers.
 - **Clarity:** simplify redundant logic, nesting and names while retaining useful abstractions
   and comments explaining intent, boundaries or design decisions. Prefer readability over line count.
-- **Behavior:** preserve the completed feature's public interfaces, validation, errors, side effects
-  and failure recovery. A simplification must not remove a trust boundary or change the task's behavior.
+- **Defensive code:** validate at trust boundaries. Identify how callers, validators or invariants
+  establish internal contracts; trust unchanged validated values rather than repeating type/null checks.
+  A type annotation does not validate untrusted input. Defensive branches need a reachable failure
+  and an explicit response; avoid defaults or exception catches that hide internal contract violations.
+  Keep required errors, documented defaults, optional-input behavior and real failure recovery.
+  Revalidate mutable/shared state when it can change after an earlier check.
+- **Behavior:** preserve the completed feature's public interfaces, success/error contracts, side
+  effects and required failure recovery. A simplification must not remove a trust boundary or change
+  the task's promised behavior.
 
 ## Implementation self-check
 

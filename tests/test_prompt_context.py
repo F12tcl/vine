@@ -14,6 +14,8 @@ from unittest.mock import patch
 from vine.assets import ASSETS_DIR
 from vine.assets.hooks import prompt_submit
 from vine.assets.hooks.runtime import task_pointer
+from vine.core import VineProject
+from vine.hooks import install_hooks
 
 
 class TestPromptContext(unittest.TestCase):
@@ -83,6 +85,36 @@ class TestPromptContext(unittest.TestCase):
         output = self.run_hook(nested)
         self.assertIn("Local 修复 (active)", output)
         self.assertEqual(before, sorted(self.hooks.iterdir()))
+
+    def test_new_project_delivers_contract_policy_through_standalone_context(self):
+        """Required guidance must reach the host even with a large project overview."""
+        root = self.base / "fresh-project"
+        VineProject.initialize(root)
+        install_hooks(root, ["codex"])
+        (root / "README.md").write_text("# Project\n" + "Project background.\n" * 4000, encoding="utf-8")
+        nested = root / "src/nested"
+        nested.mkdir(parents=True)
+        result = subprocess.run(
+            [sys.executable, "-B", str(root / ".vine/hooks/context.py"), "--lightweight", "--json"],
+            cwd=nested, capture_output=True, text=True, encoding="utf-8",
+            env={**os.environ, "PYTHONPATH": ""}, timeout=10,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        data = json.loads(result.stdout)
+        self.assertEqual(data["root"], str(root))
+        self.assertEqual(data["code_state"], "unknown")
+        self.assertLessEqual(len(data["text"]), 18000)
+        rules = {line.split("**")[1]: line for line in data["text"].splitlines()
+                 if line.startswith("- **")}
+        for requirement in ("unchanged values", "reachable failure", "explicit response",
+                            "do not mask contract violations", "required defaults/recovery", "revalidate state"):
+            with self.subTest(requirement=requirement):
+                self.assertIn(requirement, rules["Trusted Internals"])
+        self.assertIn("trust-boundary validation", rules["Clear Simplification"])
+        self.assertIn("required failure recovery", rules["Clear Simplification"])
+        installed = (root / ".agents/skills/vine/references/simplify.md").read_text(encoding="utf-8")
+        self.assertIn("A type annotation does not validate untrusted input", installed)
+        self.assertIn("optional-input behavior", installed)
 
     def test_missing_invalid_and_nonobject_metadata_fall_back_to_free_session(self):
         self.task.parent.mkdir(parents=True)
