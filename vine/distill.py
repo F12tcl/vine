@@ -16,6 +16,7 @@ from vine.assets.hooks.runtime import local_path, project_lock, revision, write_
 from vine.assets.hooks.records import handoff, markdown_lines, read_record, validate_reflection
 
 RULE_BLOCK = re.compile(r"(?ms)^```vine-rules\n(.*?)\n```\s*$")
+SHORTCUT_LINE = re.compile(r"(?:[-*+]\s+|(?://|#)\s*)?shortcut:\s*(.*)$", re.IGNORECASE)
 
 
 def _apply_rules(existing: str, notes: str, task_id: str) -> tuple[str, int]:
@@ -77,13 +78,44 @@ def extract_shortcuts_from_text(text: str) -> list[str]:
     results = []
     for line in text.splitlines():
         line = line.strip()
-        m = re.match(r"(?:[-*+]\s+|(?://|#)\s*)?shortcut:\s*(.*)$", line, re.IGNORECASE)
+        m = SHORTCUT_LINE.match(line)
         if m:
             val = m.group(1).strip()
             # Ignore empty, placeholders or table/header markers
             if val and val.lower() not in ("none.", "none", "<the limit>, <when to upgrade>"):
                 results.append(val)
     return results
+
+
+def _extract_learnings(lines: list[tuple[int, str]]) -> list[str]:
+    """Join soft-wrapped legacy bullets without crossing skipped Markdown blocks."""
+    paragraphs: list[list[str]] = []
+    in_learnings = False
+    next_line = 0
+    for number, line in lines:
+        heading = re.match(r"(#{1,6})\s+(.*?)(?:\s+#+)?$", line)
+        if heading:
+            if len(heading.group(1)) <= 2:
+                in_learnings = heading.group(1) == "##" and heading.group(2) == "Post-Task Learnings"
+            continue
+        if not in_learnings or line in ("", "-", "*", "+"):
+            continue
+        if (re.match(r"\d+[.)](?:\s|$)|<!--", line)
+                or re.fullmatch(r"(?:-\s*){3,}|(?:\*\s*){3,}|(?:_\s*){3,}", line)):
+            continue
+        shortcut = SHORTCUT_LINE.match(line)
+        bullet = re.match(r"[-*+]\s+(.+)", line)
+        if bullet:
+            paragraphs.append([bullet.group(1)])
+        elif number == next_line and not shortcut:
+            paragraphs[-1].append(line)
+        else:
+            continue
+        next_line = 0 if shortcut else number + 1
+
+    items = (" ".join(parts) for parts in paragraphs)
+    return [item for item in items if not item.startswith("(To be distilled")
+            and item.lower().rstrip(".") not in ("none", "n/a", "not applicable")]
 
 
 def _item_key(text: str) -> str:
@@ -132,26 +164,11 @@ def _distill_task_experience(project: VineProject, task_id: str, append_to_conve
 
     # Filter each document separately: an unclosed example cannot consume the other.
     # Keep raw notes for structured-rule validation below.
-    notes_lines = [line for _, line in markdown_lines(notes_text)]
-    spec_lines = [line for _, line in markdown_lines(spec_text)]
+    notes_lines = list(markdown_lines(notes_text))
+    spec_lines = list(markdown_lines(spec_text))
     # Task-level `shortcut:` markers may be written in either file.
-    shortcuts = extract_shortcuts_from_text("\n".join(notes_lines + spec_lines))
-
-    # Extract Post-Task Learnings section
-    learnings: list[str] = []
-    in_learnings = False
-    for line in notes_lines:
-        heading = re.match(r"(#{1,6})\s+(.*?)(?:\s+#+)?$", line)
-        if heading:
-            if len(heading.group(1)) <= 2:
-                in_learnings = heading.group(1) == "##" and heading.group(2) == "Post-Task Learnings"
-            continue
-        bullet = re.match(r"[-*+]\s+(.+)", line)
-        if in_learnings and bullet:
-            clean = bullet.group(1).strip()
-            if (not clean.startswith("(To be distilled")
-                    and clean.lower().rstrip(".") not in ("none", "n/a", "not applicable")):
-                learnings.append(clean)
+    shortcuts = extract_shortcuts_from_text("\n".join(line for _, line in notes_lines + spec_lines))
+    learnings = _extract_learnings(notes_lines)
 
     if not append_to_conventions:
         return {

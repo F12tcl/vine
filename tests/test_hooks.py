@@ -313,8 +313,8 @@ class TestHookInstall(unittest.TestCase):
     def test_retired_mixed_hook_group_preserves_user_commands_and_has_an_accurate_preview(self):
         settings = self.temp_dir / ".opencode/hooks.json"
         settings.parent.mkdir()
-        user = {"command": "echo mine"}
-        group = {"matcher": "startup", "hooks": [{"command": "python .vine/hooks/x.py"}, user]}
+        user = {"command": "python .vine/hooks/x.py"}
+        group = {"matcher": "startup", "hooks": [{"command": "python .vine/hooks/session_start.py"}, user]}
         settings.write_text(json.dumps({"hooks": {"SessionStart": [group]}}), encoding="utf-8")
         before = settings.read_bytes()
         preview = install_hooks(self.temp_dir, ["claude"], dry_run=True)
@@ -329,7 +329,7 @@ class TestHookInstall(unittest.TestCase):
         opencode = self.temp_dir / ".opencode"
         opencode.mkdir()
         (opencode / "hooks.json").write_text(
-            json.dumps({"hooks": {"SessionStart": [{"hooks": [{"command": "x .vine/hooks/x.py"}]}]}}),
+            json.dumps({"hooks": {"SessionStart": [{"hooks": [{"command": "python .vine/hooks/session_start.py"}]}]}}),
             encoding="utf-8",
         )
 
@@ -467,13 +467,16 @@ class TestHookInstall(unittest.TestCase):
         res = subprocess.run(
             [sys.executable, str(self.project.hooks_dir / "prompt_submit.py")],
             cwd=str(self.temp_dir),
+            input="{}",
             capture_output=True,
             text=True,
             encoding="utf-8",
         )
         self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertIn("Add Metrics Endpoint", res.stdout)
-        self.assertIn("[Vine | Active Task:", res.stdout)
+        payload = json.loads(res.stdout)["hookSpecificOutput"]
+        self.assertEqual(payload["hookEventName"], "UserPromptSubmit")
+        self.assertIn("Add Metrics Endpoint", payload["additionalContext"])
+        self.assertIn("[Vine | Active Task:", payload["additionalContext"])
 
 
 if __name__ == "__main__":

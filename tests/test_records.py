@@ -5,6 +5,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from vine.assets.hooks.context import context_data
 from vine.assets.hooks.records import checkpoint_base, handoff, save_checkpoint
 from vine.core import VineProject
 
@@ -48,6 +49,9 @@ class TestLegacyHandoff(unittest.TestCase):
             self.save()
             self.project.start_task(self.task["id"])
             self.assertIn(self.original, self.notes.read_text(encoding="utf-8"))
+            text = context_data(self.root, lightweight=True)["text"]
+            self.assertIn("Legacy notes:", text)
+            self.assertIn("server schema pending", text)
             self.save()
         text = self.notes.read_text(encoding="utf-8")
         self.assertIn(self.original, text)
@@ -55,6 +59,29 @@ class TestLegacyHandoff(unittest.TestCase):
         journal = (self.project.workspace_dir / "journal.md").read_text(encoding="utf-8")
         self.assertIn(f"../tasks/{self.task['id']}/notes.md", journal)
         self.assertNotIn("```vine-checkpoint", journal)
+
+    def test_existing_untouched_task_promotes_free_progress(self):
+        empty = self.project.create_task("Unstarted", auto_activate=False)
+        with patch.dict(os.environ, {"VINE_SESSION_ID": "new-free-session"}):
+            self.save()
+            self.project.start_task(empty["id"])
+            text = context_data(self.root, lightweight=True)["text"]
+            self.assertIn("Next: Confirm the server schema", text)
+            self.assertNotIn("Legacy notes:", text)
+
+    def test_saving_and_importing_only_touch_the_formal_checkpoint(self):
+        self.save()
+        formal = self.notes.read_text(encoding="utf-8")
+        sample = "````markdown\n" + formal + "````\n"
+        self.notes.write_text(sample + formal + sample, encoding="utf-8")
+        self.save()
+        with patch.dict(os.environ, {"VINE_SESSION_ID": "joining"}):
+            self.save()
+            self.project.start_task(self.task["id"])
+        text = self.notes.read_text(encoding="utf-8")
+        self.assertTrue(text.startswith(sample))
+        self.assertEqual(text.count(sample), 2)
+        self.assertEqual(handoff(text)["session"], "legacy-owner")
 
 
 if __name__ == "__main__":

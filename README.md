@@ -68,6 +68,14 @@ Vine is useful for long-running changes, interrupted work, projects with several
 and teams that want readable task history and engineering rules. It also works with a single host.
 Small changes can use a free-session checkpoint without creating a task.
 
+### What's new in 0.4.0
+
+- Automatic startup shows the current session's handoff or bound task and a short index of unfinished tasks. Run `vine context` for the wider project view or `vine context --json` before verification.
+- A finished, unblocked free session can save `next: []`. Bound tasks and blocked sessions still require a next action. When a session joins a task with existing progress, that task's current handoff remains authoritative.
+- The skills now ask for tests only when existing coverage would miss a concrete regression. Low-risk changes need no review waiver; review findings can be short. The completion workflow checks the named task before recording acceptance.
+
+To upgrade an existing npm installation, run `npm install -g vine-harness@0.4.0`, then `vine update --dry-run` and `vine update` in each project. Existing `AGENTS.md` files are user-owned and are not overwritten.
+
 ## Quick start
 
 Install **Python 3.9+** first. The npm launcher also requires **Node 16+**; your coding host may
@@ -182,8 +190,9 @@ flowchart LR
     B --> C[Implement]
     C --> D[Simplify task diff]
     D --> E[Verify final code]
-    E --> F[Review or record low-risk reason]
-    F --> G[Save checkpoint]
+    E -->|Review required| F[Review]
+    E -->|Otherwise| G[Save checkpoint]
+    F --> G
     G --> H[Complete and archive]
     F -->|Blocking finding| C
 ```
@@ -239,8 +248,8 @@ The `vine` skill follows the Ponytail ladder:
 5. Use one clear line when readable; otherwise write the minimum correct implementation.
 
 Keep logic for the same responsibility together and use established module interfaces. Preserve
-trust-boundary validation, required failure recovery, security and accessibility. Cover changed
-non-trivial branches, loops, parsers and security behavior with meaningful tests. Mark deliberate debt as
+trust-boundary validation, required failure recovery, security and accessibility. Test observable
+behavior: run existing tests, and add or extend a case only for a regression they would miss. Mark deliberate debt as
 `shortcut: <the limit>, <when to upgrade>`.
 
 ### 4. Simplify and verify
@@ -278,8 +287,8 @@ Full review is required for:
 - Concurrency and shared state.
 - Module dependencies, interfaces or responsibility changes.
 
-Low-risk local edits, documentation corrections and formatting can omit full review when none of
-those conditions applies, with a concrete reason in notes. Documentation that changes a public
+When none of those conditions applies, the scoped self-check and relevant verification suffice;
+no review note is needed. Documentation that changes a public
 contract or agent policy can still require review. For high-risk work, prefer an independent
 read-only reviewer when useful host delegation is available.
 
@@ -292,12 +301,14 @@ Prepare the payload described under [checkpoints](#checkpoints-and-verification)
 vine checkpoint --file .vine/handoff.json
 ```
 
-Record completed work, checks, blockers, next actions, the review result or skip reason, and useful
-reflection. Save after meaningful stages, significant verification or blockers, before switches,
+Record completed work, checks, blockers, next actions and useful reflection. Include the review
+result when a review took place. Save after meaningful stages, significant verification or blockers, before switches,
 compaction or handoff, and before ending a reply with substantive progress.
 
 ### 6. Complete and archive
 
+When asked to finish a named task that is not bound, save any pending work, run `vine task start <id>`,
+and check that fresh `vine context --json` points to its notes. Read its spec and notes first.
 Once acceptance criteria are met, collect this task's debt markers, reflection and rule-use
 feedback in notes. Evaluate any reusable lesson against the full conventions and prepare explicit
 rule operations if justified. Save the final checkpoint, then run:
@@ -309,7 +320,8 @@ vine task list --all
 
 With `auto_distill: true`, completion validates and applies proposed lessons before marking the
 task `done` and archiving it under `.vine/archive/<YYYY-MM>/`. A rule conflict leaves the task
-unfinished for correction and retry. `vine task done <task-id>` selects a task explicitly;
+unfinished for correction and retry. With `auto_distill: false`, completion archives without
+checking or applying rule proposals. `vine task done <task-id>` names the task to archive;
 `vine task archive <task-id>` handles older completed tasks that have not yet been archived.
 
 **The CLI does not run tests, invoke a reviewer or prove acceptance.** Those judgments and their
@@ -387,6 +399,10 @@ project/
 When a task has notes, the journal stores a result sentence and a link rather than copying the
 execution history. A free session uses the journal checkpoint target returned by context. On task
 creation or selection, its detailed handoff moves into task notes and leaves a navigation link.
+If the task already has a checkpoint, it stays current: the incoming free-session progress is
+kept separately for reconciliation. Handwritten legacy notes also stay current until the task
+gets an explicit checkpoint. In the full `vine context` overview a returning free session sees
+its own checkpoint first, with the remaining recent-handoff slots filled from the project journal.
 
 The glossary defines vocabulary rather than implementation. An ADR is appropriate only when a
 decision is **hard to reverse**, **surprising without context** and **the result of a real trade-off**.
@@ -427,8 +443,10 @@ The JSON form includes `root`, `session`, `text`, `code_state` and the checkpoin
 ### Automatic recovery and explicit verification
 
 Claude Code and Codex startup hooks, and Pi before-agent recovery, use the same installed reader.
-Automatic recovery is lightweight: it skips the Git content fingerprint and marks saved validation
-unverified. Antigravity follows the entry guidance and runs context actively.
+Startup shows core conventions and a short list of unfinished tasks. A free session recovers only
+its own handoff; a bound session sees its goal, blockers, next steps and latest completed item.
+`vine context` shows the wider project overview, recent handoffs and recorded checks. Startup skips
+the Git fingerprint, so saved checks are unverified. Antigravity runs context actively.
 
 Reuse fresh host-injected context for the run, refresh after task selection, and run full
 `vine context --json` before verification and again after the checks. The reader lives in
@@ -458,10 +476,11 @@ archive path when old records make a historical ID ambiguous.
 ## Checkpoints and verification
 
 A checkpoint is a **cumulative handoff**, not a transcript or a claim that tests pass. Save the
-work the next session needs: completed changes, actual checks, blockers and an executable next step.
+work the next session needs: completed changes, actual checks, blockers and any remaining next steps.
 
 1. Run full `vine context --json` and read the latest full record at `checkpoint.target`.
-2. Merge its completed work, validation, blockers, next actions and reflection into your draft.
+2. Merge the task's current handoff, or, in the shared journal, only the handoff for your `session`.
+   With no matching journal handoff, start fresh. The base revision still covers the whole file.
 3. Copy the returned target and base revision into a UTF-8 JSON payload.
 4. Save it with `vine checkpoint --file <path>`.
 
@@ -490,7 +509,9 @@ When checks have run, each entry in `validation` has this form:
 ```
 
 `validation: []` means no checks ran; `blockers: []` means no blockers. Record completed work or a
-concrete blocker, and keep `next` nonempty, including completion when no implementation work remains.
+concrete blocker. Always include `next`: use `[]` only when a free session has finished its work
+with no blockers. A bound task or an unresolved blocker requires a next action. Saving a checkpoint
+does not complete or archive a task.
 The input file is limited to 256 KiB and the serialized payload to 64,000 characters; keep supporting
 detail in task notes. The CLI stamps the source session and save time.
 
@@ -501,9 +522,9 @@ state makes saved validation historical/unverified. Even a matching state remain
 not independent test attestation.
 
 Checkpoint target and full-record revision are compared inside one short project OS lock, followed
-by atomic replacement. Two saves using the same base cannot both succeed. On a conflict, reread and
-merge the newer full record before retrying; updating only the revision would discard another
-writer's progress. Notes remain authoritative if a process stops before its journal link is updated.
+by atomic replacement. Two saves using the same base cannot both succeed. On a conflict, repeat
+the read and merge above; do not just replace the revision. Notes remain authoritative if a
+process stops before its journal link is updated.
 
 Optional `reflection` preserves lessons and feedback in the same record. Entries are upserted by
 stable ID; omission does not erase previously saved reflection. If a free-to-task migration finds
@@ -855,7 +876,7 @@ managed templates. Project uninstallation is separate from removing the global C
 | No Vine project found | Change into the intended project, or initialize its root. Discovery uses the nearest ancestor `.vine/`. |
 | New window shows no bound task | Run `vine task list`, then `vine task start <id>` using the new conversation's own identity. |
 | Checkpoint requires a session | Confirm the host's ID reaches the shell, or consistently use `vine --session <your-id>` in that terminal. |
-| Checkpoint revision conflict | Read the latest full record, merge both writers' progress, obtain fresh context and retry with the merged payload. |
+| Checkpoint revision conflict | Reread context and merge the [applicable handoff](#checkpoints-and-verification) before retrying. |
 | Saved verification is historical | Run checks against the final code with full context before and after; keep the original state on older results. |
 | Skills or automatic context are missing | Check `vine platforms`, refresh with `vine update`, restart the host and inspect its hook/trust settings and entry-file imports. |
 | Update reports edited files | Review the conflicts; use `-n` for a merge copy or `-f` when you intend to replace the managed content. |
@@ -959,6 +980,14 @@ Vine 本身不调用模型。模型和工具能力来自你已经使用的编程
 适合持续开发、容易中断的任务、多窗口协作，以及希望积累项目规范的个人或团队。只使用一种代理也可以；
 小改动可以保存在自由会话 checkpoint 中，不必为了保存进展创建任务。
 
+### 0.4.0 更新
+
+- 自动启动只展示当前会话的交接或绑定的任务，以及未完成任务的简短索引。需要项目全貌时运行 `vine context`，验证前运行 `vine context --json`。
+- 自由会话已完成且无阻塞时，可用 `next: []` 收尾；绑定任务或仍有阻塞时仍须写明下一步。自由会话加入已有进展的任务时，不会用自己的交接覆盖任务原有进度。
+- 只有现有测试抓不住具体回归时才补测试。低风险改动不必解释为何跳过正式审查，审查发现可以用一段话写清；完成指定任务前，先确认验收记录写入该任务。
+
+已有 npm 安装可运行 `npm install -g vine-harness@0.4.0`，再在各项目内依次运行 `vine update --dry-run` 和 `vine update`。已有的 `AGENTS.md` 由用户维护，不会被覆盖。
+
 ### 安装与首次使用
 
 需要 **Python 3.9+**；npm 启动器还需要 **Node 16+**。代理宿主自身可能要求更新的运行环境。
@@ -1009,12 +1038,13 @@ vine context
 2. **明确范围与验收。** 不确定的目标、行为和取舍交给 grill；代码、调用方、测试和配置中的事实由代理先调查。
    已经清楚并授权的实现可以直接开始，已接受的决定不重复询问。
 3. **完成最小实现。** 先找已有实现并按契约复用，再考虑标准库、已有依赖和最少必要代码。保留信任边界校验、
-   防止数据丢失的错误处理、安全和可访问性，为改动的非平凡逻辑提供有意义的测试。
+   防止数据丢失的错误处理、安全和可访问性。验证行为，不数分支：先跑相关测试，只有现有用例抓不到某个具体错误时才补测。
 4. **简化并验证。** 实现后只检查本任务的差异，保持高内聚、低耦合和清晰可读。验证前后运行完整
    `vine context --json`，保存真实命令、结果和对应代码状态；修改后的代码不能沿用旧结果冒充当前验证。
-5. **按风险审查并保存。** 必须审查的变更先完成 review；低风险略过时在 notes 写具体理由。
+5. **按风险审查并保存。** 命中审查条件时完成 review 并记录结果；其余改动自检并验证即可。
    阻断发现必须修复、重验并复查。准备交接 JSON 后用 `vine checkpoint --file .vine/handoff.json` 保存。
-6. **满足验收后完成。** 收集本任务的限制、候选经验和规则反馈，判断是否需要显式规则提案；保存最终 checkpoint，
+6. **满足验收后完成。** 如果指定的任务不是当前绑定任务，先保存当前待交接的进展，再执行 `vine task start <id>`。
+   刷新 `vine context --json`，确认目标是该任务的笔记，并阅读其 spec 和 notes。满足验收后保存最终 checkpoint，
    执行 `vine task done`。默认提炼有效规则并归档到 `.vine/archive/<YYYY-MM>/`。未完成工作保留 active 和下一步。
 
 阶段完成、关键验证或阻塞、切换任务、压缩、交接，以及有实质进展的回复结束前都要保存 checkpoint。
@@ -1050,7 +1080,7 @@ vine context
 明确要求 review，或者实际变更涉及以下任一项时，必须在宣告实现完成和 `vine task done` 前审查：
 安全/信任边界、持久化写入、公开接口与配置/数据格式、并发、跨模块依赖与职责。
 
-没有这些条件的低风险局部改动、文档纠错和格式调整，可以记录具体理由后略过完整 review。
+未触发这些条件时，自检并运行相关验证即可，不必解释为什么没做完整审查。
 改变公开契约或代理政策的文档仍可能需要审查。高风险变更在可行时优先独立只读审查。
 阻断结论保持任务未完成，修复后重新自检、运行相关验证并复查最终版本。CLI 提示政策，不会自动调用
 审查模型，也不会验证代理是否遵循政策。详细标准见
@@ -1071,6 +1101,9 @@ vine context
 | 跨任务导航与自由会话交接 | `.vine/workspace/journal.md` |
 
 有 notes 时，journal 只保存结果句和链接。自由会话创建或选中任务后，详细交接迁入 notes。
+如果任务已有 checkpoint，任务原有的阻塞项、下一步和验证结果保持不变，自由会话进展单独保留供核对。
+旧格式的手写笔记也继续作为进度来源，直到为该任务显式保存新的 checkpoint。
+手动运行 `vine context` 时，自由会话自己的 checkpoint 优先，其余位置展示项目最近的交接。
 术语和 ADR 在有实际内容时才创建；ADR 必须同时满足难以逆转、缺乏上下文时令人意外、真实取舍三项条件。
 
 正式记录位于项目中，但是否提交 Git 由仓库策略决定。需要跨机器恢复时，应明确提交或转移 specs、tasks
@@ -1089,7 +1122,8 @@ vine context --json
 摘要总预算为 18,000 字符，优先当前任务和规范，阻塞与下一步先于完成历史。省略提示和源文件路径帮助
 定位完整内容；没有指定查询时，按当前任务标题、spec 和下一步选择相关规范。
 
-自动恢复是轻量读取，代码指纹标为未知、旧验证标为未验证。完整 JSON 提供 `code_state` 和
+自动启动只列核心约束和未完任务索引。自由会话仅恢复自己的交接；绑定任务优先展示目标、阻塞、下一步和最近完成项。
+项目概览、其他交接和验证明细仍可用 `vine context` 查看。自动启动不计算指纹，旧验证均标为未验证。完整 JSON 提供 `code_state` 和
 `checkpoint.target` / `checkpoint.base_revision`；验证前后及准备保存时使用完整读取。
 Git 指纹不覆盖 `.vine/`、忽略文件、依赖和外部服务，指纹一致也不证明命令确实执行。
 
@@ -1105,9 +1139,10 @@ vine --session retry-work checkpoint --file .vine/handoff.json
 未识别身份的旧式 shell 共享兼容指针，checkpoint 要求明确身份。两个会话可以分别绑定任务；
 对同一任务的保存则检查记录版本。
 
-准备 checkpoint 时先读最新完整目标记录，合并完成内容、验证、阻塞、下一步和已有 reflection，
-再使用本次上下文返回的 target 与 base revision。JSON 为 UTF-8，文件最大 256 KiB，序列化内容最多
-64,000 字符；至少记录完成内容或具体阻塞。`validation: []` 表示没有运行检查，`next` 必须非空。
+准备 checkpoint 时先读最新完整目标记录：任务内合并该任务的当前交接；共享 journal 中只合并 `session`
+与当前会话相同的交接，没有就从空白开始。两种情况下，base revision 都对应整个目标文件。JSON 为 UTF-8，文件最大 256 KiB，序列化内容最多
+64,000 字符；至少记录完成内容或具体阻塞。`validation: []` 表示没有运行检查。`next` 必填：仅当自由会话
+已完成工作且没有阻塞时可写 `[]`。已绑定任务或仍有阻塞时，必须写明下一步。保存 checkpoint 不会完成或归档任务。
 示例和字段说明见[交接与验证](#checkpoints-and-verification)。
 
 并发冲突时重新读取并合并两边进展，再重试；不能只替换版本号强行覆盖。突然中断时 notes 是已保存进展的
@@ -1127,7 +1162,7 @@ CLI 校验结构、候选引用和完整旧文本的唯一精确匹配，通过�
 候选后来被拒绝不会撤销已生效规则，撤销仍需显式 revise/remove。完整说明见
 [经验与规则维护](#from-experience-to-project-rules)。
 
-默认 `vine task done` 提炼后归档；关闭 `auto_distill` 时只完成归档，可用 `vine spec distill <id>` 手动提炼。
+默认 `vine task done` 提炼后归档；关闭 `auto_distill` 时只归档，不校验或应用规则提案。需要时可用 `vine spec distill <id>` 手动提炼。
 不手工改完 conventions 又提交相同提案，避免重复沉淀。
 
 ### 平台、配置与常用命令

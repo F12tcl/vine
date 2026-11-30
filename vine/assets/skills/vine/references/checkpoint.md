@@ -15,6 +15,34 @@ context is insufficient. Fingerprints cover tracked and nonignored files except 
 ignored files, dependencies or external services. `unknown` is valid when Git cannot fingerprint.
 A matching fingerprint does not prove a command ran or adequately covered the change.
 
+## Save without losing another writer's work
+
+1. Run `vine context --json` and read the full record at `checkpoint.target`. For a task, merge
+   the task's current handoff regardless of author. For the shared journal, merge only the
+   handoff whose `session` matches the current context; if none exists, start with no prior work.
+   `checkpoint.base_revision` covers the **whole target file** in both cases.
+2. Preserve completed work, checks (with their original fingerprints), current blockers and
+   unfinished next steps. Write UTF-8 JSON, normally under `.vine/`. This example records work
+   before verification; replace its values with your own:
+
+   ```json
+   {
+     "target": "<context.checkpoint.target>",
+     "base_revision": "<context.checkpoint.base_revision>",
+     "completed": ["Updated the retry limit"],
+     "validation": [],
+     "blockers": [],
+     "next": ["Run the retry regression test"]
+   }
+   ```
+
+   Record completed work or a concrete blocker. For each check, include `command`, `result` and
+   the `code_state` tested; `validation: []` means none ran. `next` is required: only a finished
+   free session with no blockers may use `[]`.
+
+3. Run `vine checkpoint --file <json>`. On conflict, confirm the intended target and repeat the
+   read and merge before retrying; never refresh just the token. The CLI stamps the session and time.
+
 ## Capture optional reflection
 
 Add `reflection` only when there is experience worth preserving. Both of its arrays are optional,
@@ -42,51 +70,6 @@ supports a candidate and compares it with the full conventions for semantic dupl
 conflicts. The CLI validates structure and references; it does not establish truth or reuse, and no
 background model performs that judgment.
 
-## Save without losing another writer's work
-
-1. Run full `vine context --json` and read the latest full record at `checkpoint.target`.
-   Keep that record's `checkpoint.base_revision`; merge its cumulative completed work, checks,
-   blockers, unfinished next steps and reflection into the draft. Never refresh just the token to
-   force stale content through.
-2. Write UTF-8 JSON, normally under `.vine/` to keep it outside the code fingerprint. This practical
-   example omits `exceptions`; replace its illustrative strings with actual records:
-
-```json
-{
-  "target": "<context.checkpoint.target>",
-  "base_revision": "<context.checkpoint.base_revision>",
-  "completed": ["Concrete work completed"],
-  "validation": [
-    {"command": "actual command", "result": "actual result", "code_state": "<state tested>"}
-  ],
-  "blockers": [],
-  "next": ["Immediately executable next action"],
-  "reflection": {
-    "candidates": [
-      {
-        "id": "checkpoint-conflict-merge",
-        "trigger": "verified_fix",
-        "lesson": "Reread and merge a record after a base-revision conflict.",
-        "applies_when": "A checkpoint fails its base-revision check.",
-        "evidence": ["The conflicting save retained both writers' completed work."],
-        "status": "validated"
-      }
-    ],
-    "feedback": [
-      {
-        "id": "feedback-checkpoint-lock",
-        "rule": "- Check task identifiers across active and archived records, with exact matches ahead of ambiguous partial matches.",
-        "outcome": "helpful",
-        "evidence": ["The active exact ID remained selected while the archive retained both histories."]
-      }
-    ]
-  }
-}
-```
-
-3. Run `vine checkpoint --file <json>`. The CLI stamps time/session and validates the target
-   and full-record revision under a short lock. On conflict, reread and merge before retrying.
-
 Reflection arrays are upserts by `id`. Repeating an `id` updates that entry. Omitting an array or
 sending `[]` retains saved entries, so a checkpoint never erases reflection through omission. To
 retire a candidate, upsert it with status `rejected`; it remains historical but cannot be promoted.
@@ -96,11 +79,10 @@ existing task, a same-`id` record with distinct content is an identity conflict:
 surface it and preserve both sources instead of silently replacing either. Resolve the record
 identity, reread, and retry.
 
-Use the returned journal target in free sessions; never invent a task path. `validation: []`
-means no checks ran. Preserve prior verified work with its original state; never assign a new
-fingerprint to old results. Use this conversation's stable identity from [context](context.md).
 Task checkpoints update the notes' handoff region; journal keeps a result sentence and link.
 Selecting/creating a task moves the free session's detailed handoff and reflection into task notes.
+If the task already has a checkpoint, its progress and validation stay current. Read the imported
+free-session handoff separately and reconcile relevant details in the next checkpoint.
 
 Candidates remain checkpoint evidence. [Completion](completion.md) decides whether one is reusable
 and proposes any convention change; storing a candidate never changes a formal rule by itself.

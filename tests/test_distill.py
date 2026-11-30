@@ -163,6 +163,49 @@ class TestVineDistill(unittest.TestCase):
         result = distill_task_experience(self.project, task["id"])
         self.assertEqual(result["learnings"], ["First real lesson", "Second real lesson"])
 
+    def test_distill_persists_whole_learning_paragraphs(self):
+        task = self.project.create_task("Conditional retries")
+        notes = self.project.tasks_dir / task["id"] / "notes.md"
+        notes.write_text(
+            "## Post-Task Learnings\n- Retry failed writes\n"
+            "  only when the operation is idempotent\nand the deadline has not passed.\n"
+            "```text\n- Example retry policy\n```\nThis caption is not a lesson.\n"
+            "* Retry failed writes\n  only after confirming the previous attempt rolled back.\n"
+            "\nThis is a separate paragraph.\n"
+            "- Not\n  applicable.\n"
+            "## Validation\n- This result is not a lesson.\n", encoding="utf-8",
+        )
+        lessons = [
+            "Retry failed writes only when the operation is idempotent and the deadline has not passed.",
+            "Retry failed writes only after confirming the previous attempt rolled back.",
+        ]
+        result = distill_task_experience(self.project, task["id"])
+        conventions = self.project.spec_dir / "conventions.md"
+        saved = conventions.read_text(encoding="utf-8")
+        self.assertEqual(saved.rsplit("**Key Learnings**:\n", 1)[-1], "".join(f"- {item}\n" for item in lessons))
+        self.assertEqual(result["learnings"], lessons)
+
+        notes.write_text("## Post-Task Learnings\n" + "\n".join(f"+ {item}" for item in lessons), encoding="utf-8")
+        self.assertEqual(distill_task_experience(self.project, task["id"])["skipped_duplicates"], 2)
+        self.assertEqual(conventions.read_text(encoding="utf-8"), saved)
+
+    def test_learning_continuations_stop_at_other_blocks_and_shortcuts(self):
+        task = self.project.create_task("Adjacent Markdown blocks")
+        boundaries = ["> Quoted text", "    Indented code", "### Details", "1. Ordered item",
+                      "- - -", "<!-- comment -->", "-", "shortcut: standalone debt", "- shortcut: listed debt"]
+        lessons = [f"Lesson {i} with its condition" for i in range(len(boundaries))]
+        (self.project.tasks_dir / task["id"] / "notes.md").write_text(
+            "## Post-Task Learnings\n" + "".join(
+                f"- Lesson {i}\n  with its condition\n{boundary}\nUnrelated prose\n"
+                for i, boundary in enumerate(boundaries)
+            ), encoding="utf-8",
+        )
+        result = distill_task_experience(self.project, task["id"])
+        saved = (self.project.spec_dir / "conventions.md").read_text(encoding="utf-8")
+        self.assertEqual(result["learnings"], lessons)
+        self.assertNotIn("Unrelated prose", saved)
+        self.assertEqual(result["shortcuts"], ["standalone debt", "listed debt"])
+
     def test_distilling_twice_records_each_item_once(self):
         task = self.project.create_task("Repeatable Distill")
         task_dir = self.project.tasks_dir / task["id"]

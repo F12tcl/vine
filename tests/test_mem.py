@@ -723,6 +723,14 @@ class TestQueries(MemFixture):
         self.assertIsNone(mem.find_session(self.project, "nope"))
         self.assertIsNone(mem.find_session(self.project, "99"))
 
+    def test_list_number_and_exact_id_beat_an_earlier_prefix(self):
+        self.claude_session(session_id="2025-newer", ts="2025-11-20T09:00:00.000Z")
+        self.claude_session(session_id="2025", ts="2025-11-19T09:00:00.000Z")
+        mem.refresh(self.project, force=True, env=self.env)
+        self.assertEqual(self.lookup("2")["id"], "2025")
+        self.assertEqual(self.lookup("2025")["id"], "2025")
+        self.assertEqual(self.lookup("202")["id"], "2025-newer")
+
     def test_search_answers_from_the_digest_without_reading_files(self):
         # max_files=0 proves digest hits need no transcript reads at all.
         result = mem.search(self.project, "older question", max_files=0, env=self.env)

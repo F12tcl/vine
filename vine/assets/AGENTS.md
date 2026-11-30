@@ -42,7 +42,7 @@ When notes exist, journal stores only a result sentence and link. Chat history i
   - Hard-to-reverse **decisions** → `.vine/spec/adr/`, and only when the choice is *also* surprising
     without context *and* the result of a real trade-off. If any of the three is missing, skip it.
   - Task **scope & acceptance criteria** → `.vine/tasks/<id>/spec.md`.
-  - Reusable **lessons & debt** → `.vine/spec/conventions.md`, written by `vine task done`. Do not
+  - Reusable **lessons & debt** → `.vine/spec/conventions.md`, written by distillation. Do not
     hand-write an entry the distiller will record again. Propose add/revise/remove operations in notes;
     the agent judges validity and evidence, and the CLI checks exact old-text matches before applying.
     Capture reusable experience as checkpoint reflection candidates first. A candidate is evidence,
@@ -59,13 +59,13 @@ When notes exist, journal stores only a result sentence and link. Chat history i
 2. **Already in codebase?** Reuse existing helpers, patterns, and components.
 3. **Standard library or native platform?** Prefer built-in features over dependencies.
 4. **Already installed dependency?** Never add a new package for a small helper.
-5. **Can it be one clear line?** One line.
+5. **Is one line clearer?** Use it; do not compress code at the cost of readability.
 6. **Minimum code that works.**
 
 Before editing, read the full conventions and relevant specs; grep affected callers, tests, fixtures,
 config and exports. Complete the whole change and preserve public contracts, trust-boundary
-validation and required failure recovery in moved code. Follow the vine skill's shared checks
-for internal contracts and defensive code.
+validation and required failure recovery in moved code. Trust unchanged values already validated
+by the caller. Add a guard only for a reachable failure that needs handling.
 
 ### Levels
 `ponytail_mode` in `.vine/config.json`: `full` (default), `lite` (build what was asked; name the
@@ -83,7 +83,7 @@ directly. Follow the vine skill's delegation procedure when dispatching work.
 - Error handling that prevents data loss.
 - Security, authentication, and authorization.
 - Accessibility: keyboard reach, labels, contrast — for any user-facing surface.
-- Every non-trivial logic branch (branch, loop, parser, security) **must have a test**.
+- Tests for observable behavior. Reuse existing coverage; add a case only for a regression it would miss.
 - Mark deliberate debt: `shortcut: <the limit>, <when to upgrade>`.
 
 ---
@@ -94,7 +94,7 @@ in Pi, `.agents/skills/review/SKILL.md` elsewhere; `vine review` prints it).
 - **Check Conventions First**: Always read `.vine/spec/conventions.md` to check repo rules, style, and past distilled debt.
 - **Check Outside the Diff**: Grep callers and imports of modified symbols to catch regressions.
 - **Cut Unasked Bloat**: Reject speculative wrappers, options, and unused configs.
-- **Safety & Verification**: Ensure trust-boundary validation and test coverage for risky branches.
+- **Safety & Verification**: Preserve trust-boundary validation; name the regression existing tests would miss before requesting another test.
 - **Report**: Follow the review skill's authoritative format. No case, no finding; change no implementation code.
 
 ---
@@ -117,11 +117,11 @@ in Pi, `.agents/skills/review/SKILL.md` elsewhere; `vine review` prints it).
   the full conventions. Outdated feedback justifies an existing explicit revise/remove proposal;
   feedback never changes a rule by itself.
 - Use `vine task start <id>` to continue an existing task in a new window; read its full spec and notes.
-- Mark completed tasks with `vine task done`: it distills lessons into `.vine/spec/conventions.md`
-  and files the task under `.vine/archive/<YYYY-MM>/` in the same step.
+- `vine task done` archives the task under `.vine/archive/<YYYY-MM>/`; it first distills lessons
+  only when `auto_distill` is enabled (default).
 
 ## 5. Harness Commands
-- `vine task new "<title>"` / `vine task status` / `vine task done` (distill + archive)
+- `vine task new "<title>"` / `vine task status` / `vine task done`
 - `vine task archive <id>` — only for tasks an older Vine completed but left in `.vine/tasks/`
 - `vine spec show` / `vine spec term` / `vine spec adr`
 - `vine context [--json] [--query '<keywords/path>']` — read-only project recovery, relevant

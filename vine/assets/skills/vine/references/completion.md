@@ -3,13 +3,17 @@
 Use when acceptance criteria are met or the user requests `done [id]`. Compare acceptance with
 actual evidence; leave incomplete work active. A CLI success message is not proof of passing tests.
 
+For `done <id>`, a checkpoint follows the session binding, not the ID passed to `done`.
+If the named task is not bound, save any pending handoff for the current work, then run
+`vine task start <id>`. Read fresh `vine context --json`: `checkpoint.target` must point to
+the named task's notes. Read that task's spec and notes before collecting its final evidence.
+
 ## Review before completion
 
-After the [scoped self-check](simplify.md#implementation-self-check) and relevant verification,
-apply the [required-review policy](../../review/SKILL.md#when-review-is-required). Do this before
-declaring implementation finished, including in free sessions, and before `vine task done`.
-Record the decision, reviewed scope/code state, verdict and material limits in the existing
-notes/checkpoint. If the policy permits skipping full review, record the concrete low-risk reason.
+When [review is required](../../review/SKILL.md#when-review-is-required), complete it after the
+[scoped self-check](simplify.md#implementation-self-check) and verification, before declaring the
+work finished (including free sessions) or running `vine task done`. Record the reviewed scope,
+code state, verdict and material limits in the existing notes/checkpoint.
 
 A `Verdict: fix <numbers> first.` keeps the work unfinished. Return those findings to implementation;
 the existing implementation request authorizes necessary fixes within the task's scope without
@@ -71,7 +75,8 @@ complete old text exactly once. Do not also hand-apply the proposal to conventio
 under legacy `## Post-Task Learnings` bullets. Those bullets and `shortcut:` entries remain
 supported; inspect them to avoid duplicate distillation.
 
-Save a [checkpoint](checkpoint.md), then run `vine task done [id]`. It validates rule proposals,
-records provenance, applies them and archives the task. A conflict leaves the task unfinished:
-read the changed conventions/notes, resolve the proposal against evidence and retry. Report the
-outcome, actual verification, skipped work and concrete remaining risks in the user's language.
+After the [checkpoint](checkpoint.md) saves to the intended task, run `vine task done <id>`
+with that task's ID. With `auto_distill: true` (default), proposals are checked and applied
+before archival; a conflict leaves the task unfinished for correction. With `false`, completion
+archives without checking or applying proposals. Use `vine spec distill <id>` only when manual
+distillation is wanted. Report what actually ran and any remaining limits.

@@ -43,6 +43,21 @@ def find_project_root(start_path: Path | None = None) -> Path | None:
     return find_root(start_path)
 
 
+def _initial_task_notes(title: str) -> str:
+    return (
+        f"# Execution Notes: {title}\n\n"
+        "## Progress & Handoff\n"
+        "- Completed: none yet.\n"
+        "- Validation: not run.\n"
+        "- Blockers: none recorded.\n"
+        "- Next: settle scope and acceptance criteria.\n\n"
+        "## Intentional Shortcuts (`shortcut:`)\n"
+        "- None.\n\n"
+        "## Post-Task Learnings\n"
+        "- (To be distilled into spec upon completion)\n"
+    )
+
+
 def _locked(method):
     @wraps(method)
     def run(self, *args, **kwargs):
@@ -214,7 +229,7 @@ class VineProject:
                 "1. **The Ladder**: Search existing implementations, callers and tests -> Reuse compatible behavior, validation and error contracts -> Standard library -> Installed deps -> Minimum clear implementation.\n"
                 "2. **No Unrequested Bloat**: Avoid unnecessary wrappers, speculative abstractions, and unused configs.\n"
                 "3. **Safety First**: Never cut validation at trust boundaries or error handling that prevents data loss.\n"
-                "4. **Verified Code**: Every non-trivial logic branch (loops, parsing, security, finance) must have a test.\n"
+                "4. **Verified Code**: Test observable behavior. Reuse existing tests; add or extend a case only for a concrete regression they would miss.\n"
                 "5. **Intentional Debt**: Mark deliberate shortcuts with `shortcut: <the limit>, <when to upgrade>`.\n\n"
                 "## Code Style & Patterns\n"
                 "- **High Cohesion**: Keep related responsibilities together; split unrelated logic when it causes a concrete change or testing problem.\n"
@@ -396,27 +411,16 @@ class VineProject:
             "- [ ] Socratic Frontier: Address unresolved questions before implementation.\n\n"
             "## 5. Acceptance Criteria & Test Plan\n"
             "- [ ] Observable outcome 1\n"
-            "- [ ] Unit / Integration test covering risky logic\n"
+            "- [ ] How to verify that outcome (reuse existing checks where sufficient)\n"
         )
         (task_path / "spec.md").write_text(spec_content, encoding="utf-8")
 
         # Create notes.md for execution log & shortcuts
-        notes_content = (
-            f"# Execution Notes: {title}\n\n"
-            "## Progress & Handoff\n"
-            "- Completed: none yet.\n"
-            "- Validation: not run.\n"
-            "- Blockers: none recorded.\n"
-            "- Next: settle scope and acceptance criteria.\n\n"
-            "## Intentional Shortcuts (`shortcut:`)\n"
-            "- None.\n\n"
-            "## Post-Task Learnings\n"
-            "- (To be distilled into spec upon completion)\n"
-        )
+        notes_content = _initial_task_notes(title)
         (task_path / "notes.md").write_text(notes_content, encoding="utf-8")
 
         if auto_activate:
-            migrate_free_handoff(self.root_dir, task_path)
+            migrate_free_handoff(self.root_dir, task_path, notes_content)
             self.set_active_task_id(task_id)
 
         return task_data
@@ -484,7 +488,7 @@ class VineProject:
         if not task:
             return None
 
-        migrate_free_handoff(self.root_dir, task_dir)
+        migrate_free_handoff(self.root_dir, task_dir, _initial_task_notes(task.get("title", "")))
         task["status"] = "active"
         task["updated_at"] = datetime.now(timezone.utc).isoformat()
         _write_json_object(task_json_file, task)

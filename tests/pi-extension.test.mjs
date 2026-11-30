@@ -388,7 +388,7 @@ test('a project without a memory cache is unaffected', async (t) => {
   assert.ok(!result.systemPrompt.includes('Previous Sessions'));
   assert.ok(result.systemPrompt.includes('No bound task'));
   assert.match(result.systemPrompt, /Code state: unknown/);
-  assert.match(result.systemPrompt, /Lightweight recovery:.*validation is unverified/);
+  assert.match(result.systemPrompt, /Lightweight recovery:.*UNVERIFIED for current code/);
 });
 
 test('ponytail_mode lite and ultra reach the model; full is not noise', async (t) => {

@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import re
 from datetime import datetime, timezone
+from itertools import accumulate
 from pathlib import Path
 
 if __package__:
@@ -11,7 +12,6 @@ if __package__:
 else:
     from runtime import active_task_id, local_path, project_lock, read_json, revision, session_id, write_text_atomic
 
-CHECKPOINT = re.compile(r"^<!-- vine:checkpoint:start -->\n.*?^<!-- vine:checkpoint:end -->\n?", re.S | re.M)
 DATA = re.compile(r"^```vine-checkpoint\n(.*?)\n```$", re.S | re.M)
 
 
@@ -37,12 +37,21 @@ def read_record(path: Path) -> str:
         return ""
 
 
+def _checkpoint_span(text: str) -> slice | None:
+    start = None
+    for number, line in markdown_lines(text):
+        if line == "<!-- vine:checkpoint:start -->":
+            start = number - 1
+        elif start is not None and line == "<!-- vine:checkpoint:end -->":
+            lines = text.splitlines(keepends=True)
+            offset = sum(map(len, lines[:start]))
+            return slice(offset, offset + sum(map(len, lines[start:number])))
+    return None
+
+
 def handoff(text: str) -> dict:
-    # Only formal records outside Markdown examples can supply recovered state.
-    start = next((number for number, line in markdown_lines(text)
-                  if line == "<!-- vine:checkpoint:start -->"), None)
-    checkpoint = CHECKPOINT.match("".join(text.splitlines(keepends=True)[start - 1:])) if start else None
-    match = DATA.search(checkpoint[0]) if checkpoint else None
+    span = _checkpoint_span(text)
+    match = DATA.search(text[span]) if span else None
     try:
         value = json.loads(match[1]) if match else {}
     except ValueError:
@@ -130,8 +139,6 @@ def _validate(payload: object) -> dict:
             raise ValueError(f"{name} must be an array of non-empty strings (use [] for none).")
     if not payload["completed"] and not payload["blockers"]:
         raise ValueError("Record completed work or a concrete blocker before saving.")
-    if not payload["next"]:
-        raise ValueError("Record a next action, including completion when nothing remains.")
     if not isinstance(payload["validation"], list):
         raise ValueError("validation must be an array; use [] when no checks ran.")
     for check in payload["validation"]:
@@ -149,19 +156,47 @@ def _validate(payload: object) -> dict:
 
 
 def _block(record: dict) -> str:
-    return ("<!-- vine:checkpoint:start -->\n## Latest Handoff\n```vine-checkpoint\n"
+    title = "Latest Handoff" if "completed" in record else "Imported Reflection"
+    return (f"<!-- vine:checkpoint:start -->\n## {title}\n```vine-checkpoint\n"
             + json.dumps(record, ensure_ascii=False, indent=2)
             + "\n```\n<!-- vine:checkpoint:end -->\n")
 
 
 def _notes(text: str, record: dict) -> str:
-    text = CHECKPOINT.sub("", text).lstrip()
+    span = _checkpoint_span(text)
+    if span:
+        return text[:span.start] + _block(record) + text[span.stop:]
     return _block(record) + "\n" + text
 
 
-def _session_pattern(identity: str) -> re.Pattern:
+def journal_spans(text: str):
+    """Yield (session hash or None, source slice) in journal order."""
+    offsets = list(accumulate(map(len, text.splitlines(keepends=True)), initial=0))
+    entries = []
+    pending = None
+    for number, line in markdown_lines(text):
+        start = offsets[number - 1]
+        if text.startswith("### ", start):
+            entries.append((None, start, None))
+        elif text.startswith("<!-- vine:session:", start):
+            marker = re.fullmatch(r"<!-- vine:session:([0-9a-f]{64}):(start|end) -->", line)
+            if marker and marker[2] == "start":
+                pending = marker[1], start, len(entries)
+            elif marker and pending and marker[1] == pending[0]:
+                key, opening, index = pending
+                # A navigation heading is part of its session, not a legacy entry.
+                del entries[index:]
+                entries.append((key, opening, offsets[number]))
+                pending = None
+    for i, (key, start, stop) in enumerate(entries):
+        if stop is None:
+            stop = entries[i + 1][1] if i + 1 < len(entries) else len(text)
+        yield key, slice(start, stop)
+
+
+def _session_spans(text: str, identity: str) -> list[slice]:
     key = revision(identity)
-    return re.compile(rf"^<!-- vine:session:{key}:start -->\n.*?^<!-- vine:session:{key}:end -->\n?", re.S | re.M)
+    return [span for owner, span in journal_spans(text) if owner == key]
 
 
 def _journal_entry(identity: str, content: str) -> str:
@@ -169,9 +204,23 @@ def _journal_entry(identity: str, content: str) -> str:
     return f"<!-- vine:session:{key}:start -->\n{content.rstrip()}\n<!-- vine:session:{key}:end -->\n"
 
 
-def _update_journal(text: str, identity: str, content: str) -> str:
-    # Move an updated session to the end so the recent tail is actually recent.
-    return _session_pattern(identity).sub("", text).rstrip() + "\n\n" + _journal_entry(identity, content)
+def _update_journal(text: str, identity: str, content: str, spans: list[slice]) -> str:
+    # Move the session to the tail, without stripping prose or its whitespace.
+    kept = []
+    pos = 0
+    for span in spans:
+        kept.append(text[pos:span.start])
+        pos = span.stop
+    tail = text[pos:]
+    if tail and not tail.endswith("\n"):
+        tail += "\n"
+    opening = len(tail)
+    tail += _journal_entry(identity, content)
+    # The last removed block ended outside any fence. Only its suffix can hide the append.
+    if opening and not any(span.start == opening for _, span in journal_spans(tail)):
+        raise ValueError("Cannot append a journal entry inside an open Markdown fence; close the fence and retry.")
+    kept.append(tail)
+    return "".join(kept)
 
 
 def _write_records(first: Path, first_text: str, second: Path, second_text: str) -> None:
@@ -198,51 +247,60 @@ def save_checkpoint(root: Path, payload: object) -> dict:
         if payload["target"] != target.relative_to(root).as_posix() or payload["base_revision"] != revision(original):
             raise RuntimeError("Checkpoint conflict: record or binding changed. Read vine context and full records, merge, then retry.")
         journal = local_path(root, root / ".vine/workspace/journal.md")
+        if not payload["next"] and (target != journal or payload["blockers"]):
+            raise ValueError("Record a next action for a bound task or an unresolved blocker.")
+        journal_text = original if target == journal else read_record(journal)
+        spans = _session_spans(journal_text, identity)
         previous_text = original
         if target == journal:
-            match = _session_pattern(identity).search(original)
-            previous_text = match[0] if match else ""
+            previous_text = original[spans[-1]] if spans else ""
         previous = handoff(previous_text)
         if "reflection" in payload or "reflection" in previous:
             record["reflection"] = _merge_reflection(previous.get("reflection", {}), payload.get("reflection", {}))
             _validate({**payload, "reflection": record["reflection"]})
         if target == journal:
-            updated = _update_journal(original, identity, _block(record))
+            updated = _update_journal(original, identity, _block(record), spans)
             write_text_atomic(target, updated)
         else:
             updated = _notes(original, record)
             result = " ".join((record["completed"] or record["blockers"])[0].split())[:300]
             link = target.relative_to(journal.parent.parent).as_posix()
             navigation = f"### [{record['updated_at']}] {result} — [task notes](../{link})"
-            _write_records(target, updated, journal, _update_journal(read_record(journal), identity, navigation))
+            _write_records(target, updated, journal, _update_journal(journal_text, identity, navigation, spans))
         return {"target": payload["target"], "base_revision": revision(updated), "updated_at": record["updated_at"]}
 
 
-def migrate_free_handoff(root: Path, task_dir: Path) -> None:
+def migrate_free_handoff(root: Path, task_dir: Path, empty_notes: str) -> None:
     """Called under the lifecycle lock before binding a free conversation to a task."""
     identity = session_id()
     if not identity:
         return
     journal = local_path(root, root / ".vine/workspace/journal.md")
     text = read_record(journal)
-    match = _session_pattern(identity).search(text)
-    record = handoff(match[0]) if match else {}
+    spans = _session_spans(text, identity)
+    record = handoff(text[spans[-1]]) if spans else {}
     if not record:
         return
     notes = local_path(root, task_dir / "notes.md")
     original = read_record(notes)
     prior_record = handoff(original)
+    promote = not original.strip() or original == empty_notes
+    current = dict(record if promote else prior_record)
     if "reflection" in prior_record or "reflection" in record:
-        record["reflection"] = _merge_reflection(prior_record.get("reflection", {}), record.get("reflection", {}), migrating=True)
-        if len(json.dumps(record, ensure_ascii=False)) > 64000:
+        current["reflection"] = _merge_reflection(prior_record.get("reflection", {}), record.get("reflection", {}), migrating=True)
+        if len(json.dumps(current, ensure_ascii=False)) > 64000:
             raise ValueError("Merged checkpoint exceeds 64000 characters; keep supporting detail in task records.")
-    # Existing task handoffs remain in its history when a free session joins it.
-    previous = CHECKPOINT.search(original)
-    if previous:
-        original = CHECKPOINT.sub("", original) + "\n## Earlier Task Handoff\n" + previous[0].replace(
-            "<!-- vine:checkpoint:start -->", "").replace("<!-- vine:checkpoint:end -->", "")
-    updated = _notes(original, record)
+    if promote or prior_record:
+        updated = _notes(original, current)
+    else:
+        # Handwritten legacy progress stays first. Store only merged reflection in
+        # the formal region until someone explicitly checkpoints the task itself.
+        updated = original + ("\n" + _block(current) if current else "")
+    if not promote:
+        # Imported evidence does not supersede the task's blockers or validation.
+        evidence = {k: v for k, v in record.items() if k != "reflection"}
+        updated += "\n## Imported Free-session Handoff\n```json\n" + json.dumps(evidence, ensure_ascii=False, indent=2) + "\n```\n"
     result = " ".join((record.get("completed") or record.get("blockers") or ["Handoff moved to task"])[0].split())[:300]
     link = notes.relative_to(root / ".vine").as_posix()
     navigation = f"### [{record['updated_at']}] {result} — [task notes](../{link})"
-    _write_records(notes, updated, journal, _update_journal(text, identity, navigation))
+    _write_records(notes, updated, journal, _update_journal(text, identity, navigation, spans))

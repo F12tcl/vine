@@ -36,8 +36,8 @@ Inspect affected code and search callers, tests, fixtures, configuration and exp
 editing. Preserve boundaries, public contracts, trust-boundary validation and required failure
 recovery when moving code.
 Record the starting revision and pre-existing differences to isolate this task's changes.
-Use the [shared checks](references/simplify.md#checks) when choosing or reusing an implementation,
-including internal contracts and defensive code.
+Use the [shared checks](references/simplify.md#checks): trust established internal contracts for
+unchanged values. Add a guard or fallback only for a reachable failure that needs that response.
 For a bug fix, trace failing callers to the shared cause and fix it there once; use caller-specific
 changes only when their contracts differ. Verify the other callers still work.
 Take the first option that fully solves the task:
@@ -50,7 +50,8 @@ Take the first option that fully solves the task:
 
 Never cut requested behavior, trust-boundary validation, data-loss prevention, security,
 accessibility or necessary hardware calibration. Include affected callers in the whole fix.
-Every non-trivial branch, loop, parser or security change needs a meaningful regression test.
+Test observable behavior, not each branch. Run existing tests that would fail if the change were
+wrong. Add or extend a case only for a concrete regression they would miss.
 Read [verification and checkpoints](references/checkpoint.md) before running checks. Run
 relevant checks; broaden only when changed interfaces, failures or unresolved risks justify it.
 Mark deliberate debt in code: `shortcut: <the limit>, <when to upgrade>`.
@@ -68,10 +69,9 @@ After implementing the requested behavior, follow the
 [scoped self-check](references/simplify.md#implementation-self-check) before final verification
 and saving progress. It applies only to this task's changes.
 
-After relevant verification, evaluate the [required-review policy](../review/SKILL.md#when-review-is-required)
-and follow [review before completion](references/completion.md#review-before-completion), including
-in free sessions. Resolve blocking findings and save the review result or concrete low-risk skip
-reason before declaring implementation finished or running `vine task done`.
+After verification, follow [review before completion](references/completion.md#review-before-completion)
+only when a [review trigger](../review/SKILL.md#when-review-is-required) applies, including in free sessions.
+Otherwise proceed to the usual handoff; no review note is needed.
 
 ## Delegate when it helps
 
@@ -102,6 +102,6 @@ Follow [checkpoints](references/checkpoint.md) after meaningful progress, signif
 or blockers, before task switches, compaction or handoff, and before ending a substantive reply.
 Save free sessions too; sudden closure restores only the last saved checkpoint.
 
-When acceptance criteria are met, read [completion](references/completion.md) to collect lessons,
-save evidence and run `vine task done [id]`. Leave partial work active. Report actual results in the user's language;
+For a task that meets acceptance, follow [completion](references/completion.md) to save its
+evidence and archive it. A finished free session ends at its checkpoint. Report actual results in the user's language;
 end with skipped/untested work and concrete remaining risks. CLI success is not a passing test.

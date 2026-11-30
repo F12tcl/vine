@@ -58,7 +58,7 @@ questions explicitly in the task spec. Create a file only when it has real conte
 | Domain vocabulary | `.vine/spec/glossary.md`, via `vine spec term` |
 | Task goal, scope, acceptance criteria and open decisions | `.vine/tasks/<id>/spec.md` |
 | Qualifying architectural decision and its rationale | `.vine/spec/adr/`, via `vine spec adr` |
-| Execution progress and candidate reusable lessons | Task `notes.md`; `vine task done` distills lessons into conventions |
+| Execution progress and candidate reusable lessons | Task `notes.md` |
 
 The glossary defines words, without code, implementation choices, TODOs or design rationale.
 Create an ADR only when the decision is **hard to reverse**, **surprising without context**, and

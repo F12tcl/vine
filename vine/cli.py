@@ -172,9 +172,7 @@ def cmd_init(args: argparse.Namespace) -> None:
     print(f"    Tasks directory: {project.tasks_dir}")
     print(f"    Platforms: {', '.join(result['platforms'])}")
     print_install(result)
-    print("\nNext steps:")
-    print('  1. Run \'vine task new "<title>"\' to create your first task.')
-    print("  2. In your AI agent, ask questions or brainstorm; specs and hooks are live!")
+    print("\nOpen your coding agent in the project, or run 'vine context' to see the project handoff.")
 
 
 def _init_existing(project: VineProject, args: argparse.Namespace, requested: list[str]) -> None:
@@ -367,7 +365,7 @@ def cmd_task_list(args: argparse.Namespace) -> None:
     active_id = active["id"] if active else None
 
     if not tasks:
-        print("No tasks found. Create one with 'vine task new \"<title>\"'.")
+        print("No tasks found.")
         return
 
     print("\nTasks in project:")
@@ -386,7 +384,7 @@ def cmd_task_status(args: argparse.Namespace) -> None:
     active = project.get_active_task()
     if not active:
         print("[Vine] No active task currently set.")
-        print("Run 'vine task start <id>' or 'vine task new \"<title>\"'.")
+        print("Free-session checkpoints are available without a task.")
         return
 
     print("\n================ Active Task ================")
@@ -418,7 +416,7 @@ def _finish_task(args: argparse.Namespace, project: VineProject) -> None:
         sys.exit(1)
 
     # Guidance before lifecycle writes, not evidence that an agent performed review.
-    print("[i] Before completion: finish required review, or record a concrete low-risk reason in notes.")
+    print("[i] Before completion: finish required review.")
     print("    'vine review' prints the policy; the CLI does not verify review.")
 
     if project.get_config().get("auto_distill", True):

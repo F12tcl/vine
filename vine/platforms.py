@@ -7,7 +7,7 @@ Two kinds of file:
   `vine uninstall` can delete them.
 * **Merged files** — shared JSON settings the user also owns (`.claude/settings.json`,
   `.codex/hooks.json`). Vine only ever adds or removes its own hook entries, identified
-  by a command that runs `.vine/hooks/`. Everything else in those files is left exactly
+  by a direct Python invocation of a registered hook script. Everything else is left exactly
   as it was.
 
 `AGENTS.md` is written only when absent: it is the user's cross-platform entry point,
@@ -20,11 +20,12 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shlex
 import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 from .assets import (
     HOOK_SCRIPT_NAMES,
@@ -37,7 +38,11 @@ from .assets import (
 from .assets.hooks.runtime import write_text_atomic
 from .managed import project_path
 
-HOOK_COMMAND_MARK = ".vine/hooks/"
+_HOOKS = (
+    ("SessionStart", ".vine/hooks/session_start.py", 10),
+    ("UserPromptSubmit", ".vine/hooks/prompt_submit.py", 5),
+)
+_HOOK_PATHS = tuple(script for _, script, _ in _HOOKS)
 AGENTS_FILE = "AGENTS.md"
 # Claude Code reads CLAUDE.md and only falls back to AGENTS.md when there is no CLAUDE.md in
 # the working directory or in any directory above it (v2.1.277+, `claude-md-or-agents-md`).
@@ -125,6 +130,14 @@ def resolve_python_command() -> str:
     return exe
 
 
+_PS_SINGLE_QUOTES = str.maketrans({quote: quote * 2 for quote in "'\u2018\u2019\u201a\u201b"})
+
+
+def _ps_quote(value: str) -> str:
+    """Quote a literal argument for PowerShell (ASCII and Unicode single quotes doubled)."""
+    return "'" + value.translate(_PS_SINGLE_QUOTES) + "'"
+
+
 def hook_events(project_root: Path, platform: str) -> dict[str, list[dict]]:
     """Claude accepts exec arguments; Codex requires a complete shell command.
 
@@ -133,20 +146,18 @@ def hook_events(project_root: Path, platform: str) -> dict[str, list[dict]]:
     """
     python = resolve_python_command()
     events = {}
-    for event, script, timeout in (
-        ("SessionStart", "session_start.py", 10),
-        ("UserPromptSubmit", "prompt_submit.py", 5),
-    ):
+    for event, script, timeout in _HOOKS:
         hook = {"type": "command", "timeout": timeout}
         if platform == "codex":
-            script_path = (project_root.resolve() / ".vine" / "hooks" / script).as_posix()
+            script_path = (project_root.resolve() / script).as_posix()
             hook["command"] = shlex.join([python, script_path])
             if os.name == "nt":
-                # Codex wraps this string once more before passing it to cmd /C.
-                # Quote even paths without spaces: '&' and parentheses are legal.
-                hook["commandWindows"] = f'"{python}" "{script_path}"'
+                # Codex runs Windows hook commands via PowerShell (-NoProfile -Command),
+                # where quoted executables need `&` and single quotes block `$`/backtick expansion.
+                # Pre-PowerShell Codex builds and cmd.exe /C fallbacks are not supported by this syntax.
+                hook["commandWindows"] = f"& {_ps_quote(python)} {_ps_quote(script_path)}"
         else:
-            hook.update(command=python, args=[f"${{CLAUDE_PROJECT_DIR}}/.vine/hooks/{script}"])
+            hook.update(command=python, args=[f"${{CLAUDE_PROJECT_DIR}}/{script}"])
         group = {"hooks": [hook]}
         if event == "SessionStart":
             group["matcher"] = "startup|resume|clear|compact"
@@ -154,21 +165,66 @@ def hook_events(project_root: Path, platform: str) -> dict[str, list[dict]]:
     return events
 
 
-def _is_vine_command(command: object) -> bool:
-    """Identify a Vine command without claiming the surrounding hook group.
-
-    The mark is checked across both command variants and `args`: it lives in `args` for
-    the exec form Vine writes, while a legacy shell-form entry carries it in
-    `command`. Both must stay recognizable so upgrades replace and uninstall removes
-    an entry written by either shape.
-    """
-    if not isinstance(command, dict):
+def _runs_hook(executable: object, script: object) -> bool:
+    if not isinstance(executable, str) or not isinstance(script, str):
         return False
-    args = command.get("args", [])
-    values = [command.get("command", ""), command.get("commandWindows", ""),
-              *(args if isinstance(args, list) else [args])]
-    text = " ".join(str(value) for value in values)
-    return HOOK_COMMAND_MARK in text.replace("\\", "/")
+    exe = PureWindowsPath(executable)
+    if executable != resolve_python_command() and not (
+        (exe.root or executable == exe.name)
+        and re.fullmatch(r"python(?:\d+(?:\.\d+)*)?(?:\.exe)?", exe.name, re.IGNORECASE)
+    ):
+        return False
+    path = script.replace("\\", "/")
+    if PureWindowsPath(path).root:
+        return any(path.endswith("/" + rel) for rel in _HOOK_PATHS)
+    return path.removeprefix("${CLAUDE_PROJECT_DIR}/") in _HOOK_PATHS
+
+
+def _shell_runs_hook(text: object, *, windows: bool = False) -> bool:
+    if not isinstance(text, str):
+        return False
+    if windows and text.startswith("& "):
+        # The PowerShell emitter doubles literal single quotes (including smart quotes).
+        pair = re.fullmatch(r"& '((?:[^']|'')*)' '((?:[^']|'')*)'", text)
+        if not pair:
+            return False
+        exe, script = (re.sub(r"(['\u2018-\u201b])\1", r"\1", word) for word in pair.groups())
+        return text == f"& {_ps_quote(exe)} {_ps_quote(script)}" and _runs_hook(exe, script)
+
+    # Early releases used native interpreter paths and a relative script. Codex also
+    # shipped a Windows override with double-quoted paths. Backslashes are literal here.
+    if windows or text.rpartition(" ")[2] in _HOOK_PATHS:
+        word = r'(?:"([^"]+)"|([^\s"&|;<>`$()]+))'
+        pair = re.fullmatch(f"{word} {word}", text)
+        if not pair:
+            return False
+        exe, bare_exe, script, bare_script = pair.groups()
+        return _runs_hook(exe or bare_exe, script or bare_script)
+
+    # POSIX Codex uses shlex.join. Round-trip so shell operators attached to a
+    # path cannot disguise a compound user command as two literal arguments.
+    try:
+        argv = shlex.split(text)
+    except ValueError:  # Malformed user command: leave it alone.
+        return False
+    return len(argv) == 2 and shlex.join(argv) == text and _runs_hook(*argv)
+
+
+def _is_vine_command(command: object) -> bool:
+    """Match a direct registered invocation, not another handler using its path as data."""
+    if not isinstance(command, dict) or command.get("type", "command") != "command":
+        return False
+    if "args" in command:
+        args = command["args"]
+        return ("commandWindows" not in command and isinstance(args, list) and len(args) == 1
+                and _runs_hook(command.get("command"), args[0]))
+    if "commandWindows" in command:
+        # Removing this handler removes both variants, including a user's override.
+        if not _shell_runs_hook(command["commandWindows"], windows=True):
+            return False
+        if "command" not in command:
+            return True
+    return _shell_runs_hook(command.get("command"))
 
 
 def is_vine_hook_entry(entry: object) -> bool:

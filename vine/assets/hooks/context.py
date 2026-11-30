@@ -13,11 +13,11 @@ from pathlib import Path
 sys.dont_write_bytecode = True
 
 if __package__:
-    from .runtime import active_task_id, find_root, local_path, read_json, read_text, session_id
-    from .records import checkpoint_base, handoff, markdown_lines, validate_reflection
+    from .runtime import active_task_id, find_root, local_path, read_json, read_text, revision, session_id
+    from .records import checkpoint_base, handoff, journal_spans, markdown_lines, validate_reflection
 else:
-    from runtime import active_task_id, find_root, local_path, read_json, read_text, session_id
-    from records import checkpoint_base, handoff, markdown_lines, validate_reflection
+    from runtime import active_task_id, find_root, local_path, read_json, read_text, revision, session_id
+    from records import checkpoint_base, handoff, journal_spans, markdown_lines, validate_reflection
 
 CONTEXT_BUDGET = 18000  # Characters, including paths and omission notices.
 
@@ -81,11 +81,14 @@ def _terms(text: str) -> set[str]:
     return terms - {"the", "and", "for", "with", "from", "this", "that", "task", "spec", "notes", "when", "should", "must"}
 
 
-def _conventions_view(raw: str, query: str, source: Path) -> str:
+def _conventions_view(raw: str, query: str, source: Path, *, brief: bool = False) -> str:
     visible = re.sub(r"(?m)^<!-- vine:rule:.*?-->\n?", "", raw)
+    prefix, separator, _ = visible.partition("## Distilled Learnings & Technical Debt")
+    core_view = (prefix.rstrip() + f"\n[Additional rules omitted. Read full source: {source}]"
+                 if brief and separator else visible)
     terms = _terms(query)
-    if len(visible) <= 3500 or not terms:
-        return visible
+    if not terms or (len(visible) <= 3500 and not (brief and separator)):
+        return core_view
     entries = []
     heading = ""
     current = None
@@ -112,7 +115,6 @@ def _conventions_view(raw: str, query: str, source: Path) -> str:
     ranked = sorted(((sum(1 / frequency[word] for word in terms & words), item) for item, words in indexed),
                     key=lambda pair: (-pair[0], pair[1]["line"]))
     # Preserve the core prefix; use the remaining budget for relevant later rules.
-    prefix = visible.split("## Distilled Learnings & Technical Debt", 1)[0]
     core = _clip(prefix, 1400, source)
     matches, used = [], 0
     for score, item in ranked:
@@ -124,7 +126,7 @@ def _conventions_view(raw: str, query: str, source: Path) -> str:
         matches.append(excerpt)
         used += len(excerpt) + 2
     if not matches:
-        return visible
+        return core_view
     return (core + "\n\nRelevant conventions (keyword matches):\n" + "\n\n".join(matches)
             + f"\n[Selected excerpts; other rules omitted. Read full source: {source}]")
 
@@ -166,6 +168,16 @@ def _handoff_text(record: dict, state: str) -> str:
     return "\n".join(lines)
 
 
+def _resume_text(record: dict, source: Path) -> str:
+    lines = []
+    for key, label in (("blockers", "Blockers"), ("next", "Next"), ("completed", "Completed")):
+        items = record.get(key)
+        if isinstance(items, list) and items:
+            values = items[-1:] if key == "completed" else items
+            lines.append(f"{label}: " + _clip("; ".join(map(str, values)), 360, source))
+    return "\n".join(lines)
+
+
 def context_data(root: Path, *, lightweight: bool = False, query: str = "") -> dict:
     root = root.resolve()
     if find_root(root) != root:
@@ -180,14 +192,15 @@ def context_data(root: Path, *, lightweight: bool = False, query: str = "") -> d
     except (OSError, RuntimeError, UnicodeError) as exc:
         data["checkpoint"] = None
         checkpoint = str(exc)
+    base_line = "" if lightweight else f"Checkpoint base: {checkpoint}\n"
     header = (f"# Vine Project Context\nProject root: {root}\nSession: {identity or 'unidentified; use vine --session <stable-id>'}\n"
-              f"Code state: {state}\nCheckpoint base: {checkpoint}\n"
+              f"Code state: {state}\n{base_line}"
               "Read full conventions and relevant task spec/notes before coding. Checkpoints are saved reports, not proof of current test success.\n"
               "Use task start to select a clearly matching task; do not copy another conversation's identity.")
     parts = [header]
     if lightweight:
-        parts.append("Lightweight recovery: code state was not computed; validation is unverified. "
-                     "Run vine context --json before verification or preparing a checkpoint.")
+        parts.append("Lightweight recovery: saved checks are HISTORICAL / UNVERIFIED for current code. "
+                     "Use vine context for the project overview; run vine context --json before verification or checkpointing.")
     developer = _read(root, vine / ".developer").strip()
     if developer:
         parts.append(f"Developer: {developer}")
@@ -195,11 +208,12 @@ def context_data(root: Path, *, lightweight: bool = False, query: str = "") -> d
     def add(title: str, body: str, source: Path, limit: int):
         parts.append(f"## {title}\nSource: {source}\n" + _clip(body or "Not recorded.", limit, source))
 
-    readme = next((p for p in (root / "README.md", root / "README", root / "README.rst") if p.is_file()), root / "README.md")
-    purpose = re.sub(r"<[^>]+>", "", _read(root, readme))
-    add("Project purpose / use", purpose.lstrip(), readme, 1000)
-    architecture = vine / "spec/architecture.md"
-    add("Architecture", _read(root, architecture), architecture, 1000)
+    if not lightweight:
+        readme = next((p for p in (root / "README.md", root / "README", root / "README.rst") if p.is_file()), root / "README.md")
+        purpose = re.sub(r"<[^>]+>", "", _read(root, readme))
+        add("Project purpose / use", purpose.lstrip(), readme, 1000)
+        architecture = vine / "spec/architecture.md"
+        add("Architecture", _read(root, architecture), architecture, 1000)
     active_id = active_task_id(vine)
     metadata, spec, notes, record = "", "", "", {}
     if active_id:
@@ -210,7 +224,7 @@ def context_data(root: Path, *, lightweight: bool = False, query: str = "") -> d
         record = handoff(notes)
     relevance = query or "\n".join((metadata, spec, str(record.get("next", ""))))
     conventions = vine / "spec/conventions.md"
-    rules = _conventions_view(_read(root, conventions), relevance, conventions)
+    rules = _conventions_view(_read(root, conventions), relevance, conventions, brief=lightweight)
     add("Required engineering conventions", rules, conventions, 3500)
     config = read_json(local_path(root, vine / "config.json"))
     mode = config.get("ponytail_mode", "full")
@@ -218,9 +232,17 @@ def context_data(root: Path, *, lightweight: bool = False, query: str = "") -> d
         parts.append(f"Ponytail level: `{mode}` — " + {"lite": "build what was asked, and name the smaller option in one line instead of taking it", "ultra": "also question the request itself: push back on any part the need does not justify"}[mode])
 
     if active_id:
-        add(f"Bound task: {active_id}", metadata + "\n" + spec, directory / "spec.md", 1800)
-        add("Latest task handoff", _handoff_text(record, state) if record else "Legacy notes: validation is historical unless checked against current code.\n" + notes,
-            directory / "notes.md", 3600)
+        task_text = metadata + "\n" + spec
+        if lightweight:
+            goal = re.search(r"(?ims)^##[ \t]+(?:\d+[.)][ \t]*)?(?:goal\b|目标)[^\n]*\n(.*?)(?=^#{1,2}[ \t]|\Z)", spec)
+            task_text = goal[1].strip() if goal else spec or metadata
+        add(f"Bound task: {active_id}", task_text, directory / "spec.md", 600 if lightweight else 1800)
+        source = directory / "notes.md"
+        if "completed" in record:
+            body = _resume_text(record, source) if lightweight else _handoff_text(record, state)
+        else:
+            body = "Legacy notes: validation is historical unless checked against current code.\n" + notes
+        add("Latest task handoff", body, source, 1300 if lightweight else 3600)
     else:
         parts.append("## No bound task\nFree session; unfinished project work is listed below.")
 
@@ -234,6 +256,10 @@ def context_data(root: Path, *, lightweight: bool = False, query: str = "") -> d
             continue
         if not isinstance(task, dict) or not task or task.get("status") in ("done", "archived"):
             continue
+        title = f"- {task.get('title', directory.name)} [{task.get('status', '?')}] ID: {directory.name}"
+        if lightweight:
+            rows.append(title)
+            continue
         notes = _read(root, directory / "notes.md")
         record = handoff(notes)
         next_steps = record.get("next", [])
@@ -241,7 +267,7 @@ def context_data(root: Path, *, lightweight: bool = False, query: str = "") -> d
         if not next_text:
             match = re.search(r"(?im)^-?\s*Next:\s*(.*)", notes)
             next_text = match[1] if match else "Read task notes to determine next action."
-        rows.append(f"- {task.get('title', directory.name)} [{task.get('status', '?')}] ID: {directory.name}\n  Next: {next_text[:250]}\n  Records: {directory} (task.json, spec.md, notes.md)")
+        rows.append(f"{title}\n  Next: {next_text[:250]}\n  Records: {directory} (task.json, spec.md, notes.md)")
     shown, used = [], 0
     for row in rows:
         if used + len(row) > 2000:
@@ -253,17 +279,31 @@ def context_data(root: Path, *, lightweight: bool = False, query: str = "") -> d
     add("Other unfinished tasks", "\n".join(shown) or "None.", vine / "tasks", 2300)
 
     journal = vine / "workspace/journal.md"
-    raw = _read(root, journal)
-    # New session blocks and legacy ### entries can coexist. Preserve each block whole.
-    entries = re.findall(r"(?ms)^<!-- vine:session:[^\n]+:start -->\n.*?^<!-- vine:session:[^\n]+:end -->|^### .*?(?=^### |^<!-- vine:session:|\Z)", raw)
-    recent = []
-    for entry in entries[-3:][::-1]:
-        record = handoff(entry)
-        text = _handoff_text(record, state) if record else re.sub(r"<!--.*?-->", "", entry, flags=re.S).strip()
-        recent.append(_clip(text, 650, journal))
-    if len(entries) > 3:
-        recent.append(f"[Omitted {len(entries) - 3} older handoffs. Full source: {journal}]")
-    add("Recent project handoffs", "\n\n".join(recent), journal, 2200)
+    if not lightweight or (identity and not active_id):
+        raw = _read(root, journal)
+        entries = list(journal_spans(raw))
+        if identity and not active_id:
+            own = revision(identity)
+            for i in range(len(entries) - 1, -1, -1):
+                key, span = entries[i]
+                if key == own:
+                    record = handoff(raw[span])
+                    if record:
+                        if lightweight:
+                            add("Your last handoff", _resume_text(record, journal), journal, 1300)
+                        else:
+                            entries.append(entries.pop(i))  # Reserve one of the three slots.
+                    break
+    if not lightweight:
+        recent = []
+        for _, span in entries[-3:][::-1]:
+            entry = raw[span]
+            record = handoff(entry)
+            text = _handoff_text(record, state) if record else re.sub(r"<!--.*?-->", "", entry, flags=re.S).strip()
+            recent.append(_clip(text, 650, journal))
+        if len(entries) > 3:
+            recent.append(f"[Omitted {len(entries) - 3} other handoffs. Full source: {journal}]")
+        add("Recent project handoffs", "\n\n".join(recent), journal, 2200)
 
     # Existing explicit opt-ins still work, without discovery or refreshing a cache.
     if config.get("mem_inject") is True:

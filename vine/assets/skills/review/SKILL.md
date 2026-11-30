@@ -30,9 +30,7 @@ or agent policy can require review too. Routine task notes/checkpoint updates al
 persistent-write implementation change. Investigate unclear risk; if material uncertainty remains,
 review rather than assume the change is low risk.
 
-When none of these conditions applies, local low-risk edits, documentation corrections or formatting
-may omit full review. Record a concrete reason in the existing notes/checkpoint; scoped self-check
-and relevant verification still apply. An explicit review request cannot be skipped on this basis.
+When none applies, the scoped self-check and relevant verification suffice. No review note is needed.
 
 For high-risk changes, prefer an independent read-only reviewer when host delegation is available
 and useful. Otherwise review in the implementing session and record the limitation or reason for
@@ -59,9 +57,9 @@ to handle findings and save the decision before `vine task done`; the CLI does n
 - **Safety:** missing trust-boundary validation, data exposure or loss, unsafe write ordering,
   swallowed failures and whether failed work can be retried without corrupting prior state.
 - **Expected load:** races, repeated discovery, unbounded history and work proportional to unrelated data.
-- **Verification:** tests for changed non-trivial branches, parsers, security and failure paths. Run
-  targeted checks when available using [verification fingerprints](../vine/references/checkpoint.md);
-  separate a reproduced defect from an unverified risk.
+- **Verification:** flag a test gap only when a concrete wrong outcome would pass existing tests
+  (for example, an unauthorized write succeeds). An uncovered branch alone is not a finding. Run
+  [targeted checks](../vine/references/checkpoint.md); distinguish reproduced defects from unverified risks.
 - **Performance:** trace slow paths at the expected workload. Check repeated I/O, queries or work
   in hot loops; use measurements or operation counts before claiming a slowdown matters.
 - **Lean implementation:** use the [shared checks](../vine/references/simplify.md#checks) for
@@ -100,26 +98,14 @@ Give a precise source location and explain what happens if the finding is left u
 
 ## Report
 
-Use the user's language, short sentences and concrete examples. Keep these stable labels:
+Lead with numbered findings in the user's language, highest severity first. Use **Must fix** for
+demonstrated bugs or safety risks, **Should fix** for concrete gaps or avoidable work, and
+**Nice to have** for optional improvements. Omit empty groups. For each finding, cite the source
+location, show the failing case or evidence and its impact, and give the smallest fix. A short
+paragraph is enough.
 
-Start with `What this change does:` in two or three sentences. State the review scope and any
-material load assumption. Group findings under **Must fix**, **Should fix**, **Nice to have**,
-omitting empty groups. Number continuously across groups.
-
-Each finding includes a short title, source location, and:
-
-- **What this is:** current behavior.
-- **Problem:** the concrete failing case and evidence.
-- **Fix:** the smallest correct change.
-- **If we skip it:** the practical consequence.
-
-Must fix covers demonstrated bugs, safety/data-loss problems and failures at expected load.
-Should fix covers concrete test gaps, duplicated policy and avoidable work. Nice to have covers
-small optional improvements; do not manufacture one to fill the group.
-
-End with `Verdict: Ship.` or `Verdict: fix <numbers> first.` Add `Lean: -<N> lines possible.` only
-when a supported deletion estimate exists, and `Not checked:` for material verification limits.
-When there are no findings, say so and summarize what was checked and what remains unverified.
+State the scope and material verification limits. If nothing was found, say so without inventing
+a finding. End with `Verdict: Ship.` or `Verdict: fix <numbers> first.`
 
 After substantial review progress, a blocker, or before handoff/compaction/end of the reply, save
 an accurate checkpoint using [checkpoints](../vine/references/checkpoint.md).

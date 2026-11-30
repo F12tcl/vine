@@ -63,14 +63,15 @@ class TestReflection(unittest.TestCase):
         self.save()  # Older callers omit reflection altogether.
         saved = handoff(self.notes.read_text(encoding="utf-8"))["reflection"]
         self.assertEqual(saved, {"candidates": [verified, second], "feedback": [self.feedback()]})
-        text = context_data(self.root, lightweight=True)["text"]
+        self.assertNotIn("export-rule-use", context_data(self.root, lightweight=True)["text"])
+        text = context_data(self.root)["text"]
         self.assertIn("export-retry [validated]", text)
         self.assertIn("not project rules", text)
         self.assertIn("export-rule-use [helpful]", text)
         self.assertEqual(self.conventions.read_bytes(), original_rules)
         self.save(reflection={"candidates": [{**second, "status": "rejected"}],
                               "feedback": [self.feedback(outcome="outdated")]})
-        text = context_data(self.root, lightweight=True)["text"]
+        text = context_data(self.root)["text"]
         self.assertNotIn("user-correction [rejected]", text)
         self.assertIn("export-rule-use [outdated]", text)
 
@@ -134,6 +135,26 @@ class TestReflection(unittest.TestCase):
         with patch.dict(os.environ, {"VINE_SESSION_ID": "free-two"}):
             self.project.start_task(self.task["id"])
             self.assertEqual(handoff(self.notes.read_text(encoding="utf-8"))["reflection"], saved)
+
+    def test_legacy_progress_remains_current_through_multiple_reflection_imports(self):
+        legacy = "# Execution Notes\n\n- Blocker: release approval pending\n"
+        self.notes.write_text(legacy, encoding="utf-8")
+        expected = []
+        for name in ("one", "two"):
+            entry = self.candidate(id=name)
+            expected.append(entry)
+            with patch.dict(os.environ, {"VINE_SESSION_ID": name}):
+                self.save(reflection={"candidates": [entry]})
+                self.project.start_task(self.task["id"])
+                notes = self.notes.read_text(encoding="utf-8")
+                self.assertTrue(notes.startswith(legacy))
+                self.assertNotIn("completed", handoff(notes))
+                self.assertEqual(handoff(notes)["reflection"]["candidates"], expected)
+                self.assertIn("release approval pending", context_data(self.root, lightweight=True)["text"])
+        self.save()
+        saved = handoff(self.notes.read_text(encoding="utf-8"))
+        self.assertIn("completed", saved)
+        self.assertEqual(saved["reflection"]["candidates"], expected)
 
     def test_oversized_migration_preserves_both_sources(self):
         self.save(reflection={"candidates": [self.candidate(lesson="A" * 33000)]})
@@ -344,7 +365,7 @@ class TestReflection(unittest.TestCase):
     def test_invalid_stored_reflection_does_not_break_context(self):
         self.save(reflection={"candidates": [self.candidate()]})
         self.notes.write_text(self.notes.read_text(encoding="utf-8").replace('"status": "candidate"', '"status": "broken"'), encoding="utf-8")
-        text = context_data(self.root, lightweight=True)["text"]
+        text = context_data(self.root)["text"]
         self.assertIn("Invalid reflection record", text)
         self.assertIn("Export repair implemented", text)
         before = self.notes.read_bytes()

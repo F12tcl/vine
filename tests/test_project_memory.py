@@ -45,9 +45,13 @@ class TestProjectMemory(unittest.TestCase):
                               capture_output=True, text=True, encoding="utf-8", timeout=20)
 
     def test_new_session_has_project_work_and_can_resume_without_cache(self):
-        task = self.project.create_task("Platform relay")
+        task = self.project.create_task("Platform relay", description="Deliver relay events in order.")
         save_checkpoint(self.root, self.payload())
         with patch.dict(os.environ, {"VINE_SESSION_ID": "new-codex", "VINE_MEM_CLAUDE_DIR": "Z:/unavailable"}):
+            startup = context_data(self.root, lightweight=True)["text"]
+            self.assertIn(task["id"], startup)
+            self.assertNotIn("add retry test", startup)
+            self.assertNotIn("Project purpose: relay events", startup)
             data = context_data(self.root)
             self.assertIn("No bound task", data["text"])
             self.assertIn("Project purpose: relay events", data["text"])
@@ -55,10 +59,13 @@ class TestProjectMemory(unittest.TestCase):
             self.assertIn("add retry test", data["text"])
             self.assertIsNone(self.project.get_active_task_id())
             self.project.start_task(task["id"])
-            resumed = context_data(self.root)["text"]
+            resumed = context_data(self.root, lightweight=True)["text"]
+            self.assertIn("Deliver relay events in order.", resumed)
+            self.assertNotIn("Technical Strategy", resumed)
             self.assertIn("parser implemented", resumed)
             self.assertIn("retry missing", resumed)
-            self.assertIn("source session: claude-a", resumed)
+            self.assertIn("add retry test", resumed)
+            self.assertIn("source session: claude-a", context_data(self.root)["text"])
         self.assertFalse((self.project.vine_dir / ".mem").exists())
 
     def test_context_cli_is_read_only_even_with_legacy_config(self):
@@ -92,14 +99,14 @@ class TestProjectMemory(unittest.TestCase):
     def test_installed_hooks_follow_claude_exec_and_codex_shell_contracts(self):
         """Exercise generated handlers, not a fabricated shell version of Claude args.
 
-        Codex 0.162.1 command_runner.rs wraps commandWindows in outer quotes and
-        passes it raw to cmd /C. On Unix it passes command to the shell with -lc.
+        Codex runs commandWindows via PowerShell (-NoProfile -Command) on Windows,
+        requiring `&` and literal single-quoting. On Unix it passes command to -lc.
         """
-        root = self.root / "project ' & $ (space)"
+        root = self.root / "project '\u2018\u2019\u201a\u201b & $var ` (space)"
         root.mkdir()
         VineProject.initialize(root)
         (root / "README.md").write_text("# Hook project sentinel", encoding="utf-8")
-        python_dir = self.root / "python env"
+        python_dir = self.root / "py '\u2019 & $env `"
         venv.EnvBuilder(with_pip=False).create(python_dir)
         python = python_dir / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
         with patch("vine.platforms.resolve_python_command", return_value=python.as_posix()):
@@ -118,8 +125,19 @@ class TestProjectMemory(unittest.TestCase):
                     self.assertNotIn("args", hook)
                     self.assertNotIn("CLAUDE_PROJECT_DIR", json.dumps(hook))
                     if os.name == "nt":
-                        comspec = subprocess.list2cmdline([os.environ.get("COMSPEC", "cmd.exe")])
-                        launches = [("cmd /C", f'{comspec} /C "{hook["commandWindows"]}"')]
+                        ps_script = (
+                            f'{hook["commandWindows"]}\n'
+                            "if ($?) { exit 0 }\n"
+                            "if ($LASTEXITCODE) { exit $LASTEXITCODE }\n"
+                            "exit 1"
+                        )
+                        shells = [shutil.which(name) for name in ("powershell", "pwsh")]
+                        launches = [
+                            (Path(shell).name, [shell, "-NoProfile", "-Command", ps_script])
+                            for shell in shells
+                            if shell
+                        ]
+                        self.assertTrue(launches, "expected PowerShell on Windows")
                         git = shutil.which("git")
                         bash = Path(git).parent.parent / "usr/bin/bash.exe" if git else Path("missing")
                         if bash.is_file():
@@ -135,9 +153,12 @@ class TestProjectMemory(unittest.TestCase):
                             self.assertEqual(result.returncode, 0, result.stderr)
                             if event == "SessionStart":
                                 self.assertIn("Session: real-shell", result.stdout)
-                                self.assertIn("Hook project sentinel", result.stdout)
+                                self.assertIn(str(root), result.stdout)
+                                self.assertNotIn("Hook project sentinel", result.stdout)
                             else:
-                                self.assertIn("[Vine | Free Session", result.stdout)
+                                payload = json.loads(result.stdout)["hookSpecificOutput"]
+                                self.assertEqual(payload["hookEventName"], "UserPromptSubmit")
+                                self.assertIn("[Vine | Free Session", payload["additionalContext"])
 
     def test_record_marker_text_inside_payload_cannot_truncate_handoff(self):
         self.project.create_task("Markers")
@@ -158,15 +179,32 @@ class TestProjectMemory(unittest.TestCase):
         self.project.complete_task(archive=True)
         self.assertNotIn(f"../tasks/{task['id']}/notes.md", journal.read_text(encoding="utf-8"))
 
-    def test_free_handoff_into_existing_task_preserves_earlier_task_details(self):
+    def test_free_handoff_into_existing_task_cannot_replace_active_work(self):
         task = self.project.create_task("Existing")
-        save_checkpoint(self.root, self.payload(completed=["previous detail"]))
+        check = {"command": "build", "result": "pass", "code_state": "unknown"}
+        save_checkpoint(self.root, self.payload(completed=["packaged"], blockers=["release approval pending"], validation=[check]))
         with patch.dict(os.environ, {"VINE_SESSION_ID": "free-b"}):
-            save_checkpoint(self.root, self.payload(completed=["free detail"]))
+            save_checkpoint(self.root, self.payload(completed=["free detail"], blockers=[], next=["review import"]))
             self.project.start_task(task["id"])
+            self.assertIn("Blockers: release approval pending", context_data(self.root, lightweight=True)["text"])
         notes = (self.project.tasks_dir / task["id"] / "notes.md").read_text(encoding="utf-8")
-        self.assertIn("previous detail", notes)
-        self.assertEqual(handoff(notes)["completed"], ["free detail"])
+        current = handoff(notes)
+        self.assertEqual(current["completed"], ["packaged"])
+        self.assertEqual(current["validation"], [check])
+        self.assertEqual(current["next"], ["add retry test"])
+        self.assertIn("free detail", notes.split("## Imported Free-session Handoff")[1])
+
+    def test_free_session_recovers_own_progress_before_other_recent_handoffs(self):
+        for i in range(4):
+            with patch.dict(os.environ, {"VINE_SESSION_ID": f"window-{i}"}):
+                save_checkpoint(self.root, self.payload(completed=[f"detail-{i}"]))
+        for session, expected in (("window-0", [0, 3, 2]), ("window-3", [3, 2, 1]), ("fresh", [3, 2, 1])):
+            with self.subTest(session=session), patch.dict(os.environ, {"VINE_SESSION_ID": session}):
+                text = context_data(self.root)["text"]
+                self.assertEqual([int(s[0]) for s in text.split("Completed: detail-")[1:]], expected)
+                brief = context_data(self.root, lightweight=True)["text"]
+                self.assertEqual([int(s[0]) for s in brief.split("Completed: detail-")[1:]],
+                                 [] if session == "fresh" else expected[:1])
 
     def test_stale_base_or_changed_binding_cannot_overwrite(self):
         task = self.project.create_task("Race")
@@ -289,7 +327,7 @@ class TestProjectMemory(unittest.TestCase):
                 self.assertIn("HISTORICAL / UNVERIFIED for current code", data["text"])
                 self.assertNotIn("matching recorded code state", data["text"])
                 self.assertIn(step, data["text"])
-                self.assertIn(tested, data["text"])
+                self.assertNotIn(tested, data["text"])
         self.assertEqual(context_data(self.root)["code_state"], tested)
         self.assertIn("matching recorded code state", context_data(self.root)["text"])
 
@@ -334,12 +372,19 @@ class TestProjectMemory(unittest.TestCase):
                 self.assertLessEqual(len(text), CONTEXT_BUDGET)
                 self.assertIn("Blockers: BLOCKER_PRIORITY", text)
                 self.assertIn("Next: NEXT_PRIORITY", text)
-                self.assertLess(text.index("Blockers: BLOCKER_PRIORITY"), text.index("Completed: Completed item 0"))
-                self.assertLess(text.index("Next: NEXT_PRIORITY"), text.index("Completed: Completed item 0"))
-                self.assertNotIn(completed[-1], text)
+                self.assertLess(text.index("Blockers: BLOCKER_PRIORITY"), text.index("Completed: Completed item 39"))
+                self.assertLess(text.index("Next: NEXT_PRIORITY"), text.index("Completed: Completed item 39"))
+                self.assertNotIn(completed[0], text)
                 source = self.root / payload["target"]
-                self.assertIn(f"Read full source: {source}", text)
+                self.assertIn(str(source), text)
                 self.assertIn(completed[-1], source.read_text(encoding="utf-8"))
+
+    def test_only_finished_free_session_can_save_without_a_next_action(self):
+        saved = save_checkpoint(self.root, self.payload(blockers=[], next=[]))
+        self.assertEqual(handoff((self.root / saved["target"]).read_text(encoding="utf-8"))["next"], [])
+        self.project.create_task("Follow-up")
+        with self.assertRaisesRegex(ValueError, "next action"):
+            save_checkpoint(self.root, self.payload(blockers=[], next=[]))
 
     def test_checkpoint_validation_rejects_invalid_or_unidentified_input(self):
         for change in ({"next": []}, {"validation": [{}]}, {"completed": "wrong"}, {"extra": "x"},

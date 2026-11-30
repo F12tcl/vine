@@ -83,7 +83,9 @@ class TestPromptContext(unittest.TestCase):
         nested.mkdir(parents=True)
         before = sorted(self.hooks.iterdir())
         output = self.run_hook(nested)
-        self.assertIn("Local 修复 (active)", output)
+        payload = json.loads(output)["hookSpecificOutput"]
+        self.assertEqual(payload["hookEventName"], "UserPromptSubmit")
+        self.assertIn("Local 修复 (active)", payload["additionalContext"])
         self.assertEqual(before, sorted(self.hooks.iterdir()))
 
     def test_new_project_delivers_contract_policy_through_standalone_context(self):
@@ -104,6 +106,7 @@ class TestPromptContext(unittest.TestCase):
         self.assertEqual(data["root"], str(root))
         self.assertEqual(data["code_state"], "unknown")
         self.assertLessEqual(len(data["text"]), 18000)
+        self.assertIn("a concrete regression they would miss", data["text"])
         rules = {line.split("**")[1]: line for line in data["text"].splitlines()
                  if line.startswith("- **")}
         for requirement in ("unchanged values", "reachable failure", "explicit response",
@@ -118,7 +121,7 @@ class TestPromptContext(unittest.TestCase):
 
     def test_missing_invalid_and_nonobject_metadata_fall_back_to_free_session(self):
         self.task.parent.mkdir(parents=True)
-        self.assertIn("Free Session", self.run_hook())
+        self.assertEqual(json.loads(self.run_hook())["hookSpecificOutput"]["additionalContext"], "[Vine | Free Session]")
         for content in ("not json", '["truthy"]', '"truthy"', "1", "null", "{}"):
             with self.subTest(content=content):
                 self.task.write_text(content, encoding="utf-8")

@@ -830,14 +830,15 @@ def _file_in_project(
 
 def find_session(project_root: Path, key: str) -> dict[str, Any] | None:
     """Look up a cached session by 1-based list index, id, id prefix, or path."""
+    exact = prefix = None
     for index, entry in enumerate(_entries(project_root), start=1):
-        if (
-            key == str(index)
-            or key in (entry.get("id"), entry.get("path"))
-            or str(entry.get("id", "")).startswith(key)
-        ):
+        if key == str(index):
             return entry
-    return None
+        if exact is None and key in (entry.get("id"), entry.get("path")):
+            exact = entry
+        if prefix is None and str(entry.get("id", "")).startswith(key):
+            prefix = entry
+    return exact or prefix
 
 
 def transcript(

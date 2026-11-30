@@ -51,6 +51,9 @@ class TestVineCLI(unittest.TestCase):
         # 1. Init
         res = self._run_cli(["init", "-u", "diana"])
         self.assertIn("Initialized Vine harness", res.stdout)
+        self.assertNotIn("vine task new", res.stdout)
+        self.assertIn("Free-session checkpoints", self._run_cli(["task", "status"]).stdout)
+        self.assertEqual(self._run_cli(["task", "list"]).stdout.strip(), "No tasks found.")
         self.assertTrue((self.temp_dir / ".vine").exists())
         # One neutral skills layer only — no bare top-level skills/ directory.
         self.assertFalse((self.temp_dir / "skills").exists())
@@ -417,7 +420,7 @@ class TestVineCLI(unittest.TestCase):
         stdout = output.getvalue()
         # The agent evaluates the policy; the CLI must not imply that it verified review.
         self.assertIn("finish required review", stdout)
-        self.assertIn("low-risk reason in notes", stdout)
+        self.assertNotIn("low-risk reason", stdout)
         self.assertIn("CLI does not verify review", stdout)
         self.assertIn("vine review", stdout)
         self.assertLess(stdout.index("Before completion:"), stdout.index("Automatically distilled learnings"))

@@ -8,6 +8,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from vine.platforms import (
     DEFAULT_PLATFORMS,
@@ -15,6 +16,7 @@ from vine.platforms import (
     RETIRED_MERGED_FILES,
     SUPPORTED_PLATFORMS,
     detect_platforms,
+    find_vine_hook_events,
     hook_events,
     managed_templates,
     merge_hook_events,
@@ -67,6 +69,8 @@ class TestPlatformSelection(unittest.TestCase):
         # part of the filename and the spawn would fail with access denied.
         self.assertEqual(Path(resolve_python_command()), Path(sys.executable))
         self.assertNotIn('"', resolve_python_command())
+        if os.name == "nt":
+            self.assertNotIn("\\", resolve_python_command())
 
     def test_hook_events_reference_the_installed_scripts(self):
         events = hook_events(self.temp_dir, "claude")
@@ -87,19 +91,32 @@ class TestPlatformSelection(unittest.TestCase):
                 self.assertNotIn(".vine/hooks/", hook["command"])
 
     def test_codex_uses_supported_shell_fields_and_resolved_script_paths(self):
-        root = self.temp_dir / "project's & (space)"
-        events = hook_events(root, "codex")
-        # Command-handler fields supported by Codex 0.162.1's HookHandlerConfig.
+        segment = "project's\u2018\u2019\u201a\u201b & $var ` (space)"
+        escaped_segment = "project''s\u2018\u2018\u2019\u2019\u201a\u201a\u201b\u201b & $var ` (space)"
+        root = self.temp_dir / segment
+        if os.name == "nt":
+            fake_python = r"C:\Program Files\py's’ $env `\python.exe"
+            expected_python = "C:/Program Files/py's’ $env `/python.exe"
+            expected_ps_python = "C:/Program Files/py''s’’ $env `/python.exe"
+        else:
+            fake_python = "/opt/py's’ $env `/python3"
+            expected_python = fake_python
+        with patch.object(sys, "executable", fake_python):
+            events = hook_events(root, "codex")
+            self.assertEqual(resolve_python_command(), expected_python)
+        # Command-handler fields supported by Codex's HookHandlerConfig.
         fields = {"type", "command", "commandWindows", "timeout", "async",
                   "statusMessage", "additionalContextLimit"}
+        base = self.temp_dir.resolve().as_posix()
         for event, filename in (("SessionStart", "session_start.py"), ("UserPromptSubmit", "prompt_submit.py")):
             hook = events[event][0]["hooks"][0]
             self.assertLessEqual(hook.keys(), fields)
-            script = (root / ".vine/hooks" / filename).resolve().as_posix()
-            self.assertEqual(shlex.split(hook["command"]), [resolve_python_command(), script])
+            script = f"{base}/{segment}/.vine/hooks/{filename}"
+            self.assertEqual(shlex.split(hook["command"]), [expected_python, script])
             self.assertNotIn("CLAUDE_PROJECT_DIR", json.dumps(hook))
             if os.name == "nt":
-                self.assertEqual(hook["commandWindows"], f'"{resolve_python_command()}" "{script}"')
+                expected_script = f"{base}/{escaped_segment}/.vine/hooks/{filename}"
+                self.assertEqual(hook["commandWindows"], f"& '{expected_ps_python}' '{expected_script}'")
             else:
                 self.assertNotIn("commandWindows", hook)
 
@@ -148,8 +165,10 @@ class TestSettingsMerge(unittest.TestCase):
         self.assertEqual(commands[0], "echo mine")
 
     def test_merge_replaces_its_own_entries_when_the_interpreter_changes(self):
+        old = {"command": "C:/Old Python/python.exe",
+               "args": ["${CLAUDE_PROJECT_DIR}/.vine/hooks/session_start.py"]}
         self.settings.write_text(
-            json.dumps({"hooks": {"SessionStart": [{"hooks": [{"command": "old-python", "args": ["x/.vine/hooks/session_start.py"]}]}]}}),
+            json.dumps({"hooks": {"SessionStart": [{"hooks": [old]}]}}),
             encoding="utf-8",
         )
         merge_hook_events(self.settings, hook_events(self.temp_dir, "claude"))
@@ -157,7 +176,7 @@ class TestSettingsMerge(unittest.TestCase):
         hooks = [h for e in data["hooks"]["SessionStart"] for h in e["hooks"]]
         self.assertEqual(len(hooks), 1)
         self.assertEqual(hooks[0]["command"], resolve_python_command())
-        self.assertNotIn("old-python", json.dumps(data))
+        self.assertNotIn(old, hooks)
 
     def test_merge_refuses_to_touch_an_unparsable_file(self):
         self.settings.write_text("{ broken", encoding="utf-8")
@@ -192,23 +211,70 @@ class TestSettingsMerge(unittest.TestCase):
         for platform in ("claude", "codex"):
             for old in (
                 {"command": "python .vine/hooks/session_start.py"},
+                {"command": r'"C:\Old Python\python.exe" .vine/hooks/session_start.py'},
+                {"command": r'C:\OldPython\python.exe .vine/hooks/session_start.py'},
+                {"command": shlex.join(["/old python/bin/python3.11", "/it's here/.vine/hooks/session_start.py"])},
                 {"command": "python", "args": ["${CLAUDE_PROJECT_DIR}/.vine/hooks/session_start.py"]},
-                {"command": "echo fallback", "commandWindows": 'python "C:/.vine/hooks/session_start.py"'},
+                {"commandWindows": 'python "C:/.vine/hooks/session_start.py"'},
+                {"commandWindows": '"C:/Old Python/python.exe" "C:/old project/.vine/hooks/session_start.py"'},
+                {"commandWindows": "& 'C:/it''s here/python.exe' 'C:/it''s here/.vine/hooks/session_start.py'"},
+                {"command": "python C:/.vine/hooks/session_start.py", "commandWindows": '"C:/python.exe" "C:/.vine/hooks/session_start.py"'},
                 {"command": "python", "args": [r"C:\project\.vine\hooks\session_start.py"]},
             ):
                 with self.subTest(platform=platform, old=old):
-                    self.settings.write_text(json.dumps({
+                    original = json.dumps({
                         "model": "kept", "hooks": {"SessionStart": [user, {"hooks": [old]}]},
-                    }), encoding="utf-8")
+                    })
+                    self.settings.write_text(original, encoding="utf-8")
                     events = hook_events(self.temp_dir, platform)
                     merge_hook_events(self.settings, events)
                     data = json.loads(self.settings.read_text(encoding="utf-8"))
                     self.assertEqual(data["hooks"]["SessionStart"], [user, *events["SessionStart"]])
                     self.assertEqual(merge_hook_events(self.settings, events), [])
+                    self.settings.write_text(original, encoding="utf-8")  # Uninstall without upgrading.
                     remove_hook_events(self.settings)
                     self.assertEqual(json.loads(self.settings.read_text(encoding="utf-8")), {
                         "model": "kept", "hooks": {"SessionStart": [user]},
                     })
+
+    def test_update_and_uninstall_leave_user_invocations_of_vine_paths_alone(self):
+        script = ".vine/hooks/session_start.py"
+        user = {"matcher": "resume", "hooks": [
+            {"command": "report", "args": [".vine/hooks/context.py"]},
+            {"command": "report .vine/hooks/context.py"},
+            {"command": "python", "args": [".vine/hooks/context.py"]},
+            {"command": "/bin/python-wrapper", "args": [script]},
+            {"command": f"/bin/python-wrapper {script}"},
+            {"command": "python", "args": ["report.py", script]},
+            {"command": f"python report.py {script}"},
+            {"command": f"python {script} && report"},
+            {"command": f"python /repo;report/{script}"},
+            {"command": f"python {script}", "args": ["--report"]},
+            {"command": f"python not{script}"},
+            {"command": f"python {script}.bak"},
+            {"commandWindows": f"& 'C:/bin/report.exe' 'C:/project/{script}'"},
+            {"commandWindows": f"& 'C:/bin/python.exe' 'C:/it\u2019s here/{script}'"},
+            {"command": f"python {script}", "commandWindows": f"report {script}"},
+            {"command": f"report {script}", "commandWindows": f'python "C:/{script}"'},
+            {"command": "python", "args": [script], "commandWindows": f"report {script}"},
+            {"command": "python", "args": script}, {"command": f"python '{script}"},
+            {"type": "prompt", "command": f"python {script}"},
+        ]}
+        original = {"model": "kept", "hooks": {"SessionStart": [user]}}
+        for platform in ("claude", "codex"):
+            with self.subTest(platform=platform):
+                self.settings.write_text(json.dumps(original), encoding="utf-8")
+                before = self.settings.read_bytes()
+                self.assertEqual(find_vine_hook_events(self.settings), [])
+                self.assertEqual(remove_hook_events(self.settings), [])
+                self.assertEqual(self.settings.read_bytes(), before)
+                events = hook_events(self.temp_dir, platform)
+                merge_hook_events(self.settings, events)
+                data = json.loads(self.settings.read_text(encoding="utf-8"))
+                self.assertEqual(data["hooks"]["SessionStart"], [user, *events["SessionStart"]])
+                self.assertEqual(merge_hook_events(self.settings, events), [])
+                remove_hook_events(self.settings)
+                self.assertEqual(json.loads(self.settings.read_text(encoding="utf-8")), original)
 
     def test_mixed_groups_keep_user_commands_and_metadata_on_repeated_updates_and_removal(self):
         for platform in ("claude", "codex"):
@@ -241,7 +307,7 @@ class TestSettingsMerge(unittest.TestCase):
 
     def test_removal_of_a_mixed_group_changes_commands_without_removing_the_group(self):
         user = {"command": "echo keep"}
-        group = {"matcher": "compact", "hooks": [{"command": "python .vine/hooks/x.py"}, user]}
+        group = {"matcher": "compact", "hooks": [{"command": "python .vine/hooks/session_start.py"}, user]}
         self.settings.write_text(json.dumps({"hooks": {"SessionStart": [group]}}), encoding="utf-8")
         self.assertEqual(remove_hook_events(self.settings), ["SessionStart"])
         self.assertEqual(json.loads(self.settings.read_text(encoding="utf-8")),
