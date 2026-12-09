@@ -348,6 +348,45 @@ class TestVineDistill(unittest.TestCase):
         self.assertEqual(result["task_id"], task["id"])
         self.assertEqual(conventions.read_text(encoding="utf-8"), original)
 
+    def test_fenced_quoted_and_indented_vine_rules_examples_are_ignored(self):
+        task = self.project.create_task("Document vine-rules syntax")
+        notes = self.project.tasks_dir / task["id"] / "notes.md"
+        notes.write_text(
+            "~~~~markdown\n"
+            "```vine-rules\n"
+            '[{"op": "add", "new": "- Never apply tilde-fenced example", "reason": "example"}]\n'
+            "```\n"
+            "~~~~\n\n"
+            "````markdown\n"
+            "```vine-rules\n"
+            "not even valid json\n"
+            "```\n"
+            "````\n\n"
+            "> ```vine-rules\n"
+            '> [{"op": "add", "new": "- Never apply quoted example", "reason": "example"}]\n'
+            "> ```\n\n"
+            "    ```vine-rules\n"
+            '    [{"op": "add", "new": "- Never apply indented example", "reason": "example"}]\n'
+            "    ```\n\n"
+            "```vine-rules\n"
+            '[{"op": "add", "new": "- Apply only real top-level rule", "reason": "verified"}]\n'
+            "```\n",
+            encoding="utf-8",
+        )
+        distill_task_experience(self.project, task["id"])
+        saved = (self.project.spec_dir / "conventions.md").read_text(encoding="utf-8")
+        self.assertIn("- Apply only real top-level rule", saved)
+        self.assertNotIn("Never apply", saved)
+
+        broken = self.project.create_task("Unclosed top-level rule block")
+        (self.project.tasks_dir / broken["id"] / "notes.md").write_text(
+            "```vine-rules\n"
+            '[{"op": "add", "new": "- Unclosed", "reason": "broken"}]\n',
+            encoding="utf-8",
+        )
+        with self.assertRaisesRegex(ValueError, "Malformed vine-rules block"):
+            distill_task_experience(self.project, broken["id"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -462,6 +462,55 @@ class TestRefreshAndCache(MemFixture):
         self.assertEqual(full["remaining"], 0)
         self.assertEqual(len(mem.load_cache(self.project)["sessions"]), 100)
 
+    def test_explicit_foreign_cwd_does_not_leak_through_lossy_encoded_dir(self):
+        # `app/api` and `app-api` collide under lossy directory encoding.
+        nested_project = self.tmp / "app" / "api"
+        foreign_project = self.tmp / "app-api"
+        nested_project.mkdir(parents=True)
+        foreign_project.mkdir(parents=True)
+        encoded = mem.encoded_project_name(nested_project)
+        self.assertEqual(encoded, mem.encoded_project_name(foreign_project))
+
+        foreign_file = self.claude_session(
+            session_id="foreign-collision",
+            cwd=str(foreign_project),
+            directory=self.claude / f"-{encoded}",
+            turns=[("collision-secret-needle", "replied")],
+        )
+        digest = mem.parse_session_file(foreign_file, "claude")
+        self.assertFalse(mem.session_belongs_to(digest, nested_project))
+        mem.refresh(nested_project, sources=["claude"], force=True, env=self.env)
+        self.assertEqual(mem.load_cache(nested_project)["sessions"], {})
+        result = mem.search(nested_project, "collision-secret-needle", sources=["claude"], env=self.env)
+        self.assertEqual(result["hits"], [])
+
+    def test_codex_search_deduplicates_event_mirrors_and_reuses_negative_cache(self):
+        own = self.codex_session(thread_id="own-dedup")
+        with own.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps({"type": "response_item", "payload": {
+                "type": "message", "role": "user",
+                "content": [{"type": "input_text", "text": "dedup-unique-needle"}],
+            }}) + "\n")
+            handle.write(json.dumps({"type": "event_msg", "payload": {
+                "type": "user_message", "message": "dedup-unique-needle",
+            }}) + "\n")
+            handle.write(json.dumps({"type": "response_item", "payload": {
+                "type": "message", "role": "user",
+                "content": [{"type": "input_text", "text": "follow-up turn"}],
+            }}) + "\n")
+        for index in range(3):
+            self.codex_session(thread_id=f"foreign-{index}", cwd=str(self.tmp / f"other-{index}"))
+
+        mem.refresh(self.project, sources=["codex"], force=True, env=self.env)
+        with patch.object(mem, "_peek_cwd", wraps=mem._peek_cwd) as heads:
+            second = mem.refresh(self.project, sources=["codex"], force=True, env=self.env)
+            found = mem.search(self.project, "dedup-unique-needle", sources=["codex"], env=self.env)
+        self.assertEqual(second["unchanged"], 1)
+        self.assertEqual(heads.call_count, 0)
+        self.assertEqual(len(found["hits"]), 1)
+        self.assertEqual(found["hits"][0]["path"], str(own))
+        self.assertEqual(mem.parse_session_file(self.tmp / "vanished.jsonl", "codex"), {})
+
     def test_cached_sessions_outside_discovery_are_updated_without_head_reads(self):
         path = self.codex_session()
         mem.refresh(self.project, sources=["codex"], force=True, env=self.env)

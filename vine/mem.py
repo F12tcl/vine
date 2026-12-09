@@ -169,7 +169,7 @@ def iter_session_files(
     env: Mapping[str, str] | None = None,
 ) -> Iterator[tuple[str, Path]]:
     """Fresh discovery for explicit mem queries; sort all files before parsing limits."""
-    found: list[tuple[str, Path]] = []
+    found: list[tuple[float, str, Path]] = []
 
     def walk(name: str, directory: Path, depth: int) -> None:
         try:
@@ -178,7 +178,11 @@ def iter_session_files(
                     if depth > 1 and entry.is_dir(follow_symlinks=False):
                         walk(name, Path(entry.path), depth - 1)
                     elif depth == 1 and entry.name.endswith(".jsonl") and entry.is_file():
-                        found.append((name, Path(entry.path)))
+                        try:
+                            mtime = entry.stat().st_mtime
+                        except OSError:
+                            mtime = 0.0
+                        found.append((mtime, name, Path(entry.path)))
         except OSError:
             return
 
@@ -186,15 +190,8 @@ def iter_session_files(
         if name in SOURCES:
             source = SOURCES[name]
             walk(name, source_root(source, env), len(source.pattern.split("/")))
-    found.sort(key=lambda item: _mtime(item[1]), reverse=True)
-    return iter(found)
-
-
-def _mtime(path: Path) -> float:
-    try:
-        return path.stat().st_mtime
-    except OSError:
-        return 0.0
+    found.sort(key=lambda item: item[0], reverse=True)
+    return ((name, path) for _, name, path in found)
 
 
 def encode_project_dir(path: str | Path) -> str:
@@ -429,7 +426,10 @@ def parse_session_file(path: Path, source_id: str) -> dict[str, Any]:
     if not (user_messages or assistant_messages or summaries or name):
         return {}
 
-    stat = path.stat()
+    try:
+        stat = path.stat()
+    except OSError:
+        return {}
     return {
         "id": path.stem,
         "source": source_id,
@@ -453,8 +453,9 @@ def parse_session_file(path: Path, source_id: str) -> dict[str, Any]:
 
 def session_belongs_to(entry: dict[str, Any], project_root: Path) -> bool:
     """Project attribution without decoding lossy directory names."""
-    if _path_is_within(str(entry.get("project", "")), project_root):
-        return True
+    cwd = str(entry.get("project", "")).strip()
+    if cwd:
+        return _path_is_within(cwd, project_root)
     recorded = str(entry.get("path", ""))
     if not recorded:
         return False
@@ -515,6 +516,34 @@ def save_cache(project_root: Path, cache: dict[str, Any]) -> None:
     write_text_atomic(path, json.dumps(payload, indent=2, sort_keys=True) + "\n")
 
 
+def _ignored_cache_path(project_root: Path) -> Path:
+    return cache_path(project_root).with_name("ignored.json")
+
+
+def _load_ignored_cache(project_root: Path) -> dict[str, list[Any]]:
+    path = _ignored_cache_path(project_root)
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict) or data.get("__version") != CACHE_VERSION:
+        return {}
+    entries = data.get("ignored")
+    return entries if isinstance(entries, dict) else {}
+
+
+def _save_ignored_cache(project_root: Path, ignored: dict[str, Any]) -> None:
+    path = _ignored_cache_path(project_root)
+    if not ignored:
+        path.unlink(missing_ok=True)
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {"__version": CACHE_VERSION, "ignored": ignored}
+    write_text_atomic(path, json.dumps(payload, indent=2, sort_keys=True) + "\n")
+
+
 def _file_signature(path: Path) -> tuple[float, int] | None:
     try:
         stat = path.stat()
@@ -565,6 +594,25 @@ def source_for_path(path: Path, env: Mapping[str, str] | None = None) -> str | N
     return None
 
 
+def _path_belongs_to_project(
+    project_root: Path,
+    path: Path,
+    source_id: str,
+    encoded: str,
+    exact_directories: set[str],
+) -> bool:
+    """Confirm project ownership using recorded cwd before falling back to exact dir names."""
+    if source_id in ("claude", "pi"):
+        if not _dir_name_matches(path, encoded):
+            return False
+        cwd = _peek_cwd(path, source_id)
+        if cwd:
+            return _path_is_within(cwd, project_root)
+        return any(parent.name in exact_directories for parent in path.parents)
+    # Codex stores sessions by date, not by project, so the cwd is inside.
+    return _path_is_within(_peek_cwd(path, source_id), project_root)
+
+
 def candidate_files(
     project_root: Path,
     sources: Sequence[str] | None = None,
@@ -578,16 +626,7 @@ def candidate_files(
     encoded = encoded_project_name(project_root)
     exact_directories = _project_dir_names(project_root)
     for source_id, path in iter_session_files(sources, env):
-        if source_id in ("claude", "pi"):
-            if _dir_name_matches(path, encoded):
-                cwd = _peek_cwd(path, source_id)
-                if _path_is_within(cwd, project_root) or (
-                    not cwd and any(parent.name in exact_directories for parent in path.parents)
-                ):
-                    yield source_id, path
-            continue
-        # Codex stores sessions by date, not by project, so the cwd is inside.
-        if _path_is_within(_peek_cwd(path, source_id), project_root):
+        if _path_belongs_to_project(project_root, path, source_id, encoded, exact_directories):
             yield source_id, path
 
 
@@ -615,6 +654,7 @@ def refresh(
 
     cache = load_cache(project_root)
     sessions: dict[str, Any] = cache["sessions"]
+    ignored: dict[str, Any] = _load_ignored_cache(project_root)
 
     if not force and cache.get("refreshed_at"):
         try:
@@ -632,28 +672,53 @@ def refresh(
 
     pending: list[tuple[str, Path]] = []
     seen: set[str] = set()
+    seen_foreign: set[str] = set()
+    signatures: dict[str, tuple[float, int]] = {}
     unchanged = 0
+    encoded = encoded_project_name(project_root)
+    exact_directories = _project_dir_names(project_root)
 
     # Keep cached paths available across host-directory/environment changes.
-    known = [
-        (entry["source"], Path(key)) for key, entry in sessions.items()
-        if isinstance(entry, dict) and entry.get("source") in sources
-        and session_belongs_to(entry, project_root)
-    ]
-    candidates = dict((str(path), (source, path)) for source, path in known)
-    candidates.update((str(path), (source, path)) for source, path in candidate_files(project_root, sources, env))
-    for source_id, path in candidates.values():
-        key = str(path)
+    for key, entry in list(sessions.items()):
+        if not (isinstance(entry, dict) and entry.get("source") in sources and session_belongs_to(entry, project_root)):
+            continue
+        path = Path(key)
         signature = _file_signature(path)
         if signature is None:
             continue
         seen.add(key)
-        if key in sessions:
-            entry = sessions[key]
-            if entry.get("_parser_version") == 2 and (entry.get("_mtime"), entry.get("_size")) == signature:
-                unchanged += 1
-                continue
+        signatures[key] = signature
+        if entry.get("_parser_version") == 2 and (entry.get("_mtime"), entry.get("_size")) == signature:
+            unchanged += 1
+        else:
+            pending.append((entry["source"], path))
+
+    for source_id, path in iter_session_files(sources, env):
+        key = str(path)
+        if key in seen:
+            continue
+        if source_id in ("claude", "pi") and not _dir_name_matches(path, encoded):
+            continue
+        signature = _file_signature(path)
+        if signature is None:
+            continue
+        sig_list = [signature[0], signature[1]]
+        if ignored.get(key) == sig_list:
+            seen_foreign.add(key)
+            continue
+        if not _path_belongs_to_project(project_root, path, source_id, encoded, exact_directories):
+            ignored[key] = sig_list
+            seen_foreign.add(key)
+            continue
+        seen.add(key)
+        ignored.pop(key, None)
+        signatures[key] = signature
         pending.append((source_id, path))
+
+    # Drop stale negative-cache entries whose files no longer exist on disk.
+    for key in list(ignored):
+        if key not in seen_foreign and not Path(key).exists():
+            del ignored[key]
 
     # Drop a cached digest only when its transcript is really gone, or when its host is
     # no longer indexed here. A host still in scope whose file exists but cannot be seen
@@ -674,7 +739,7 @@ def refresh(
         del sessions[key]
         removed += 1
 
-    pending.sort(key=lambda item: _mtime(item[1]), reverse=True)
+    pending.sort(key=lambda item: signatures[str(item[1])][0], reverse=True)
     # Parse hosts in turns as well: a busy source cannot monopolize the file budget.
     pending = [item for row in zip_longest(*([item for item in pending if item[0] == source] for source in sources))
                for item in row if item is not None]
@@ -692,6 +757,7 @@ def refresh(
     # once a cache exists it is kept up to date, including removals.
     if sessions or cache_path(project_root).exists():
         save_cache(project_root, cache)
+        _save_ignored_cache(project_root, ignored)
 
     return {
         "scanned": scanned,
@@ -728,30 +794,39 @@ def _digest_fields(entry: dict[str, Any]) -> str:
 
 
 def _file_hits(source_id: str, path: Path, query: str, limit: int) -> list[dict[str, Any]]:
-    """Scan one transcript's text for the query, with the host's own extraction."""
-    hits: list[dict[str, Any]] = []
+    """Scan one transcript's text for the query, preferring canonical messages over event mirrors."""
+    message_hits: list[dict[str, Any]] = []
+    event_hits: list[dict[str, Any]] = []
+    seen_canonical = False
     for lineno, data in _iter_lines(path):
-        if len(hits) >= limit:
+        if len(message_hits) >= limit:
             break
         if data is None:
             continue
-        for role, text, _kind in _entry_messages(data, source_id):
+        for role, text, kind in _entry_messages(data, source_id):
+            if kind == KIND_MESSAGE:
+                seen_canonical = True
+            elif kind == KIND_EVENT and seen_canonical:
+                continue
             position = text.lower().find(query)
             if position < 0:
                 continue
             start = max(position - 60, 0)
-            hits.append(
-                {
-                    "source": source_id,
-                    "path": str(path),
-                    "session": path.stem,
-                    "line": lineno,
-                    "role": role,
-                    "snippet": _truncate(text[start : start + TRUNCATE]),
-                }
-            )
+            hit = {
+                "source": source_id,
+                "path": str(path),
+                "session": path.stem,
+                "line": lineno,
+                "role": role,
+                "snippet": _truncate(text[start : start + TRUNCATE]),
+            }
+            if kind == KIND_EVENT:
+                if len(event_hits) < limit:
+                    event_hits.append(hit)
+            else:
+                message_hits.append(hit)
             break
-    return hits
+    return message_hits[:limit] if seen_canonical else event_hits[:limit]
 
 
 def search(
@@ -773,10 +848,15 @@ def search(
         return {"hits": [], "scanned_files": 0, "capped": False}
 
     hits: list[dict[str, Any]] = []
+    cache = load_cache(project_root)
+    cached = cache["sessions"]
+    ignored = _load_ignored_cache(project_root)
 
     # 1. The digest already holds first/last message per session: answer from the
     #    cache when it can, which costs no file reads.
-    for entry in _entries(project_root):
+    entries = [entry for entry in cached.values() if isinstance(entry, dict)]
+    entries.sort(key=lambda entry: str(entry.get("ended") or entry.get("started") or ""), reverse=True)
+    for entry in entries:
         if len(hits) >= limit:
             break
         if sources and entry.get("source") not in sources:
@@ -794,7 +874,7 @@ def search(
             )
 
     # 2. Then read the transcripts themselves, newest first.
-    cached = load_cache(project_root)["sessions"]
+    encoded = encoded_project_name(project_root)
     names = _project_dir_names(project_root)
     scanned = 0
     capped = False
@@ -804,7 +884,9 @@ def search(
         if scanned >= max_files:
             capped = True
             break
-        if not include_all and not _file_in_project(project_root, path, cached, names, source_id):
+        if not include_all and not _file_in_project(
+            project_root, path, cached, names, source_id, encoded=encoded, ignored=ignored
+        ):
             continue
         scanned += 1
         hits.extend(_file_hits(source_id, path, needle, limit - len(hits)))
@@ -818,14 +900,21 @@ def _file_in_project(
     cached: Mapping[str, Any],
     encoded_names: set[str],
     source_id: str,
+    *,
+    encoded: str | None = None,
+    ignored: Mapping[str, Any] | None = None,
 ) -> bool:
-    """Project filter for search: the encoded directory name, or the cached cwd."""
-    if any(parent.name in encoded_names for parent in path.parents):
-        return True
-    session = cached.get(str(path))
+    """Project filter for search: check cached/recorded cwd before exact directory fallback."""
+    key = str(path)
+    session = cached.get(key)
     if isinstance(session, dict):
         return session_belongs_to(session, project_root)
-    return _path_is_within(_peek_cwd(path, source_id), project_root)
+    if ignored and key in ignored:
+        signature = _file_signature(path)
+        if signature is not None and ignored[key] == [signature[0], signature[1]]:
+            return False
+    encoded_name = encoded_project_name(project_root) if encoded is None else encoded
+    return _path_belongs_to_project(project_root, path, source_id, encoded_name, encoded_names)
 
 
 def find_session(project_root: Path, key: str) -> dict[str, Any] | None:

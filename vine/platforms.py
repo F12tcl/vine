@@ -10,10 +10,10 @@ Two kinds of file:
   by a direct Python invocation of a registered hook script. Everything else is left exactly
   as it was.
 
-`AGENTS.md` is written only when absent: it is the user's cross-platform entry point,
-so an existing file is reported and left untouched rather than clobbered. It is also
-all Antigravity needs besides skills, since Antigravity reads `.agents/skills/`
-natively (see `SKILL_ROOTS`).
+`AGENTS.md` is written when absent and refreshed by `vine update` when owned by the
+manifest (unedited copies update cleanly, edited copies report a conflict); a pre-existing
+user file is reported and left untouched rather than clobbered. It is also all Antigravity
+needs besides skills, since Antigravity reads `.agents/skills/` natively (see `SKILL_ROOTS`).
 """
 
 from __future__ import annotations
@@ -23,7 +23,7 @@ import os
 import re
 import shlex
 import sys
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PureWindowsPath
 
@@ -36,7 +36,7 @@ from .assets import (
     skill_texts,
 )
 from .assets.hooks.runtime import write_text_atomic
-from .managed import project_path
+from .managed import load_manifest, local_hash, project_path
 
 _HOOKS = (
     ("SessionStart", ".vine/hooks/session_start.py", 10),
@@ -260,17 +260,7 @@ def _write_json(path: Path, data: dict) -> None:
     write_text_atomic(path, json.dumps(data, indent=2, ensure_ascii=False) + "\n")
 
 
-def merge_hook_events(path: Path, events: dict[str, list[dict]], dry_run: bool = False) -> list[str]:
-    """Add Vine's hook groups to a settings file, keeping every other entry.
-
-    Returns the event names that changed. A file Vine cannot parse is left alone.
-    With `dry_run`, the changes are computed but nothing is written, so a preview
-    can report the same files the real run would touch.
-    """
-    data = _read_json_object(path)
-    if data is None:
-        return []
-
+def _merge_hook_data(data: dict, events: dict[str, list[dict]]) -> list[str]:
     changed: list[str] = []
     hooks = data.get("hooks")
     if not isinstance(hooks, dict):
@@ -284,18 +274,10 @@ def merge_hook_events(path: Path, events: dict[str, list[dict]], dry_run: bool =
         if merged != current:
             hooks[event] = merged
             changed.append(event)
-
-    if changed and not dry_run:
-        _write_json(path, data)
     return changed
 
 
-def remove_hook_events(path: Path, dry_run: bool = False) -> list[str]:
-    """Remove only Vine commands. Delete the file when nothing else is left."""
-    data = _read_json_object(path)
-    if data is None or not data:
-        return []
-
+def _remove_hook_data(data: dict) -> list[str]:
     removed: list[str] = []
     hooks = data.get("hooks")
     if isinstance(hooks, dict):
@@ -313,7 +295,33 @@ def remove_hook_events(path: Path, dry_run: bool = False) -> list[str]:
                 del hooks[event]
         if not hooks:
             data.pop("hooks", None)
+    return removed
 
+
+def merge_hook_events(path: Path, events: dict[str, list[dict]], dry_run: bool = False) -> list[str]:
+    """Add Vine's hook groups to a settings file, keeping every other entry.
+
+    Returns the event names that changed. A file Vine cannot parse is left alone.
+    With `dry_run`, the changes are computed but nothing is written, so a preview
+    can report the same files the real run would touch.
+    """
+    data = _read_json_object(path)
+    if data is None:
+        return []
+
+    changed = _merge_hook_data(data, events)
+    if changed and not dry_run:
+        _write_json(path, data)
+    return changed
+
+
+def remove_hook_events(path: Path, dry_run: bool = False) -> list[str]:
+    """Remove only Vine commands. Delete the file when nothing else is left."""
+    data = _read_json_object(path)
+    if data is None or not data:
+        return []
+
+    removed = _remove_hook_data(data)
     if not removed or dry_run:
         return removed
     if data:
@@ -360,7 +368,11 @@ def select_platforms(root: Path, requested: Sequence[str] | None = None) -> list
     return normalize_platforms(requested) or detect_platforms(root) or list(DEFAULT_PLATFORMS)
 
 
-def managed_templates(root: Path, platforms: Sequence[str]) -> dict[str, str]:
+def managed_templates(
+    root: Path,
+    platforms: Sequence[str],
+    manifest: Mapping[str, str] | None = None,
+) -> dict[str, str]:
     """Every managed file Vine would write, as POSIX relpath -> exact content."""
     files: dict[str, str] = {
         f".vine/hooks/{name}.py": hook_script(name) for name in HOOK_SCRIPT_NAMES
@@ -376,11 +388,20 @@ def managed_templates(root: Path, platforms: Sequence[str]) -> dict[str, str]:
         for relpath, content in skills.items():
             files[f"{skill_root}/{relpath}"] = content
 
-    if not project_path(root, AGENTS_FILE).exists():
+    recorded = load_manifest(root) if manifest is None else manifest
+
+    # Refresh Vine-owned AGENTS.md via normal conflict tracking; never claim a pre-existing user file.
+    agents_path = project_path(root, AGENTS_FILE)
+    if not agents_path.exists() or AGENTS_FILE in recorded:
         files[AGENTS_FILE] = agents_md()
 
-    if "claude" in platforms and not project_path(root, CLAUDE_FILE).exists():
-        files[CLAUDE_FILE] = read_asset(CLAUDE_FILE)
+    # Refresh unedited Vine-owned CLAUDE.md; leave user-customized CLAUDE.md out of conflict reporting.
+    if "claude" in platforms:
+        claude_path = project_path(root, CLAUDE_FILE)
+        if not claude_path.exists() or (
+            CLAUDE_FILE in recorded and local_hash(claude_path) == recorded[CLAUDE_FILE]
+        ):
+            files[CLAUDE_FILE] = read_asset(CLAUDE_FILE)
 
     if "pi" in platforms:
         files[".pi/extensions/vine.js"] = read_asset("pi-extension.js")
@@ -422,6 +443,40 @@ def retired_templates() -> tuple[str, ...]:
     )
 
 
+def plan_merged_surfaces(
+    root: Path, platforms: Sequence[str]
+) -> tuple[list[str], list[tuple[str, str]], list[tuple[Path, dict]]]:
+    """Validate and compute hook merges for each platform's settings file in one read."""
+    touched: list[str] = []
+    skipped: list[tuple[str, str]] = []
+    writes: list[tuple[Path, dict]] = []
+    paths = {relpath: project_path(root, relpath)
+             for name in platforms for relpath in PLATFORMS[name].merged_files}
+    loaded: dict[str, dict | None] = {}
+
+    for name in platforms:
+        for relpath in PLATFORMS[name].merged_files:
+            path = paths[relpath]
+            if relpath not in loaded:
+                loaded[relpath] = _read_json_object(path)
+            data = loaded[relpath]
+            if data is None:
+                skipped.append((relpath, "not a JSON object - left untouched"))
+                continue
+            if _merge_hook_data(data, hook_events(root, name)):
+                if relpath not in touched:
+                    touched.append(relpath)
+                    writes.append((path, data))
+
+    return touched, skipped, writes
+
+
+def apply_merged_plan(writes: Sequence[tuple[Path, dict]]) -> None:
+    """Persist pre-planned merged settings writes."""
+    for path, data in writes:
+        _write_json(path, data)
+
+
 def apply_merged_surfaces(
     root: Path, platforms: Sequence[str], dry_run: bool = False
 ) -> tuple[list[str], list[tuple[str, str]]]:
@@ -430,20 +485,9 @@ def apply_merged_surfaces(
     Returns (touched relpaths, [(relpath, reason)] for files deliberately left alone).
     With `dry_run`, reports the files a real run would touch and writes nothing.
     """
-    touched: list[str] = []
-    skipped: list[tuple[str, str]] = []
-    paths = {relpath: project_path(root, relpath)
-             for name in platforms for relpath in PLATFORMS[name].merged_files}
-
-    for name in platforms:
-        for relpath in PLATFORMS[name].merged_files:
-            path = paths[relpath]
-            if _read_json_object(path) is None:
-                skipped.append((relpath, "not a JSON object - left untouched"))
-                continue
-            if merge_hook_events(path, hook_events(root, name), dry_run=dry_run):
-                touched.append(relpath)
-
+    touched, skipped, writes = plan_merged_surfaces(root, platforms)
+    if not dry_run:
+        apply_merged_plan(writes)
     return touched, skipped
 
 
@@ -487,15 +531,37 @@ def remove_merged_surfaces(root: Path) -> list[str]:
     return touched
 
 
+def plan_retired_merged_surfaces(root: Path) -> tuple[list[str], list[tuple[Path, dict | None]]]:
+    """Validate and compute Vine hook removals from retired platform settings files."""
+    touched: list[str] = []
+    updates: list[tuple[Path, dict | None]] = []
+    paths = {relpath: project_path(root, relpath) for relpath in RETIRED_MERGED_FILES}
+    for relpath, path in paths.items():
+        data = _read_json_object(path)
+        if data is None or not data:
+            continue
+        if _remove_hook_data(data):
+            touched.append(relpath)
+            updates.append((path, data or None))
+    return touched, updates
+
+
+def apply_retired_merged_plan(updates: Sequence[tuple[Path, dict | None]]) -> None:
+    """Persist pre-planned removals from retired settings files."""
+    for path, data in updates:
+        if data:
+            _write_json(path, data)
+        else:
+            path.unlink()
+
+
 def remove_retired_merged_surfaces(root: Path, dry_run: bool = False) -> list[str]:
     """Strip Vine's entries from settings files of platforms it no longer supports.
 
     Only Vine's own entries go: a user's hooks in the same file are kept, and the file
     is deleted only once nothing else is left in it.
     """
-    touched: list[str] = []
-    paths = {relpath: project_path(root, relpath) for relpath in RETIRED_MERGED_FILES}
-    for relpath, path in paths.items():
-        if remove_hook_events(path, dry_run=dry_run):
-            touched.append(relpath)
+    touched, updates = plan_retired_merged_surfaces(root)
+    if not dry_run:
+        apply_retired_merged_plan(updates)
     return touched

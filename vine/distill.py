@@ -15,15 +15,46 @@ from vine.core import VineProject
 from vine.assets.hooks.runtime import local_path, project_lock, revision, write_text_atomic
 from vine.assets.hooks.records import handoff, markdown_lines, read_record, validate_reflection
 
-RULE_BLOCK = re.compile(r"(?ms)^```vine-rules\n(.*?)\n```\s*$")
 SHORTCUT_LINE = re.compile(r"(?:[-*+]\s+|(?://|#)\s*)?shortcut:\s*(.*)$", re.IGNORECASE)
+
+
+def _rule_blocks(notes: str) -> list[str]:
+    """Extract top-level ```vine-rules blocks, ignoring outer fences, quotes and indented examples."""
+    blocks: list[str] = []
+    outer_fence = ""
+    rule_fence = ""
+    current: list[str] = []
+    for line in notes.splitlines():
+        marker = re.match(r" {0,3}(`{3,}|~{3,})(.*)$", line)
+        if rule_fence:
+            if (marker and marker.group(1)[0] == rule_fence[0]
+                    and len(marker.group(1)) >= len(rule_fence) and not marker.group(2).strip()):
+                blocks.append("\n".join(current))
+                rule_fence = ""
+                current = []
+            else:
+                current.append(line)
+        elif outer_fence:
+            if (marker and marker.group(1)[0] == outer_fence[0]
+                    and len(marker.group(1)) >= len(outer_fence) and not marker.group(2).strip()):
+                outer_fence = ""
+        elif marker:
+            info = marker.group(2).strip()
+            if re.match(r"vine-rules\b", info):
+                if info != "vine-rules" or marker.group(1) != "```":
+                    raise ValueError("Malformed vine-rules block; use a fenced JSON array.")
+                rule_fence = marker.group(1)
+                current = []
+            else:
+                outer_fence = marker.group(1)
+    if rule_fence:
+        raise ValueError("Malformed vine-rules block; use a fenced JSON array.")
+    return blocks
 
 
 def _apply_rules(existing: str, notes: str, task_id: str) -> tuple[str, int]:
     """Apply explicit exact-text operations in memory; a conflict writes nothing."""
-    blocks = RULE_BLOCK.findall(notes)
-    if len(re.findall(r"(?m)^```vine-rules\b", notes)) != len(blocks):
-        raise ValueError("Malformed vine-rules block; use a fenced JSON array.")
+    blocks = _rule_blocks(notes)
     count = 0
     for block in blocks:
         operations = json.loads(block)

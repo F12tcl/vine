@@ -496,3 +496,40 @@ test('a pointer to something that is not vine is ignored', async (t) => {
   assert.equal(refreshedAt(cachePath), STALE, 'no CLI on this machine means no refresh');
   assert.equal(notices.length, 1, 'and the session still starts');
 });
+
+test('/vine status runs CLI asynchronously and symlinked .vine is ignored', async (t) => {
+  if (!pythonInterpreter()) return t.skip('no python interpreter to run the CLI with');
+
+  const root = tempProject(t);
+  const { commands, notices, ctx } = loadExtension();
+
+  // Verify symlinked/junctioned .vine is rejected by findVineRoot.
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'vine-pi-outside-'));
+  const linkedProject = fs.mkdtempSync(path.join(os.tmpdir(), 'vine-pi-linked-'));
+  t.after(() => fs.rmSync(outside, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(linkedProject, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(outside, '.vine'), { recursive: true });
+  fs.symlinkSync(
+    path.join(outside, '.vine'),
+    path.join(linkedProject, '.vine'),
+    process.platform === 'win32' ? 'junction' : 'dir',
+  );
+  const { handlers } = loadExtension();
+  const linkedResult = await inProject(linkedProject, () =>
+    handlers.get('before_agent_start')({ systemPrompt: 'BASE' }),
+  );
+  assert.equal(linkedResult, undefined, 'symlinked .vine must not be treated as a project root');
+
+  // Verify /vine status does not block the Node event loop while waiting on Python.
+  await inProject(root, async () => {
+    let timerFired = false;
+    const timer = setTimeout(() => { timerFired = true; }, 0);
+    try {
+      await commands.get('vine').handler('status', ctx);
+      assert.equal(timerFired, true, '/vine CLI execution must keep the event loop responsive');
+      assert.equal(notices.length, 1);
+    } finally {
+      clearTimeout(timer);
+    }
+  });
+});

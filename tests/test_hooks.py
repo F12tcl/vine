@@ -478,6 +478,60 @@ class TestHookInstall(unittest.TestCase):
         self.assertIn("Add Metrics Endpoint", payload["additionalContext"])
         self.assertIn("[Vine | Active Task:", payload["additionalContext"])
 
+    def test_vine_owned_agents_and_claude_md_refresh_while_protecting_edits(self):
+        from vine.assets import agents_md, read_asset
+        from vine.managed import hash_text, load_manifest, save_manifest
+
+        install_hooks(self.temp_dir, ["claude", "antigravity"])
+        agents_path = self.temp_dir / "AGENTS.md"
+        claude_path = self.temp_dir / "CLAUDE.md"
+
+        # Simulate an older Vine-installed AGENTS.md and CLAUDE.md matching manifest hashes.
+        old_agents = "# Old Vine AGENTS\n"
+        old_claude = "@AGENTS.md\n# old shim\n"
+        agents_path.write_text(old_agents, encoding="utf-8")
+        claude_path.write_text(old_claude, encoding="utf-8")
+        manifest = load_manifest(self.temp_dir)
+        manifest["AGENTS.md"] = hash_text(old_agents)
+        manifest["CLAUDE.md"] = hash_text(old_claude)
+        save_manifest(self.temp_dir, manifest)
+
+        refreshed = install_hooks(self.temp_dir, ["claude", "antigravity"])
+        self.assertIn("AGENTS.md", refreshed["updated"])
+        self.assertIn("CLAUDE.md", refreshed["updated"])
+        self.assertEqual(agents_path.read_text(encoding="utf-8"), agents_md())
+        self.assertEqual(claude_path.read_text(encoding="utf-8"), read_asset("CLAUDE.md"))
+
+        # User edits to Vine-owned AGENTS.md report a conflict without the foreign-file notice.
+        agents_path.write_text("# Custom team rules\n", encoding="utf-8")
+        edited = install_hooks(self.temp_dir, ["claude", "antigravity"])
+        self.assertIn("AGENTS.md", edited["conflicts"])
+        self.assertEqual(edited["notices"], [])
+        self.assertEqual(agents_path.read_text(encoding="utf-8"), "# Custom team rules\n")
+
+    def test_noop_install_reads_each_managed_and_merged_file_once(self):
+        from unittest.mock import patch
+
+        install_hooks(self.temp_dir, ["claude", "codex"])
+        reads: dict[str, int] = {}
+        real_read_text = Path.read_text
+
+        def counted_read_text(path, *args, **kwargs):
+            try:
+                rel = path.resolve().relative_to(self.temp_dir.resolve()).as_posix()
+            except ValueError:
+                rel = None
+            if rel is not None:
+                reads[rel] = reads.get(rel, 0) + 1
+            return real_read_text(path, *args, **kwargs)
+
+        with patch.object(Path, "read_text", counted_read_text):
+            install_hooks(self.temp_dir, ["claude", "codex"])
+
+        self.assertEqual(reads.get(".claude/settings.json"), 1)
+        self.assertEqual(reads.get(".codex/hooks.json"), 1)
+        self.assertEqual(reads.get(".agents/skills/vine/SKILL.md"), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -256,12 +256,14 @@ class VineProject:
         """Read current project configuration."""
         return _read_json_object(local_path(self.root_dir, self.config_path))
 
+    @_locked
     def update_config(self, updates: dict[str, Any]) -> None:
         """Update and persist project configuration."""
         cfg = self.get_config()
         cfg.update(updates)
         self.set_config(cfg)
 
+    @_locked
     def set_config(self, cfg: dict[str, Any]) -> None:
         """Replace the project configuration (used when keys must be removed)."""
         _write_json_object(local_path(self.root_dir, self.config_path), cfg)

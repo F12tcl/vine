@@ -14,14 +14,18 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { execFile, spawnSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
 
 const EXTENSION_DIR = path.dirname(fileURLToPath(import.meta.url));
 
 function findVineRoot(startDir = process.cwd()) {
   let curr = path.resolve(startDir);
   while (true) {
-    if (fs.existsSync(path.join(curr, '.vine'))) return curr;
+    const state = path.join(curr, '.vine');
+    try {
+      const stat = fs.lstatSync(state);
+      return stat.isDirectory() && !stat.isSymbolicLink() ? curr : null;
+    } catch {}
     const parent = path.dirname(curr);
     if (parent === curr) return null;
     curr = parent;
@@ -67,15 +71,19 @@ function resolvePackageRoot(root) {
 }
 
 function runVineCLI(args, packageRoot) {
-  if (!packageRoot) return null;
+  if (!packageRoot) return Promise.resolve(null);
   const py = process.env.PYTHON || (process.platform === 'win32' ? 'python' : 'python3');
   const env = {
     ...process.env,
     PYTHONPATH: [packageRoot, process.env.PYTHONPATH].filter(Boolean).join(path.delimiter),
   };
-  const res = spawnSync(py, ['-m', 'vine', ...args], { cwd: process.cwd(), encoding: 'utf8', env });
-  if (res.error) return `[!] ${res.error.message}`;
-  return (res.stdout || '') + (res.stderr || '');
+  return new Promise((resolve) => {
+    execFile(py, ['-m', 'vine', ...args], { cwd: process.cwd(), encoding: 'utf8', timeout: 15000, windowsHide: true, env },
+      (error, stdout, stderr) => {
+        if (error && !stdout && !stderr) resolve(`[!] ${error.message}`);
+        else resolve((stdout || '') + (stderr || ''));
+      });
+  });
 }
 
 export default function vineExtension(pi) {
@@ -137,7 +145,7 @@ export default function vineExtension(pi) {
         return dispatchSkill(`vine ${args}`, ctx, 'Read the vine skill to plan or finish this task, then run the lifecycle command.');
       }
       const cliArgs = ['task', sub, ...tokens.slice(1)];
-      const out = runVineCLI(cliArgs, resolvePackageRoot(findVineRoot()));
+      const out = await runVineCLI(cliArgs, resolvePackageRoot(findVineRoot()));
       show(ctx, out ?? `Run in your terminal: vine ${cliArgs.join(' ')}`);
     },
   });

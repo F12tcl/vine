@@ -20,6 +20,12 @@ else:
     from records import checkpoint_base, handoff, journal_spans, markdown_lines, validate_reflection
 
 CONTEXT_BUDGET = 18000  # Characters, including paths and omission notices.
+BRIEF_CONVENTIONS_LIMIT = 2800
+_STOP_TERMS = {
+    "the", "and", "for", "with", "from", "this", "that", "task", "spec", "notes",
+    "when", "should", "must", "in", "on", "to", "of", "is", "be", "as", "at",
+    "by", "or", "an", "it", "if", "no", "so", "up", "do", "we", "my",
+}
 
 
 def code_state(root: Path) -> str:
@@ -30,19 +36,59 @@ def code_state(root: Path) -> str:
     """
     env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0"}
     try:
-        result = subprocess.run(["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "."],
-                                cwd=root, env=env, capture_output=True, timeout=5, check=True)
+        staged_out = subprocess.run(
+            ["git", "ls-files", "-z", "--stage", "--", "."],
+            cwd=root, env=env, capture_output=True, timeout=5, check=True,
+        ).stdout
+        dirty_out = subprocess.run(
+            ["git", "diff", "-z", "--name-only", "--no-ext-diff", "--no-textconv", "--", "."],
+            cwd=root, env=env, capture_output=True, timeout=5, check=True,
+        ).stdout
+        others_out = subprocess.run(
+            ["git", "ls-files", "-z", "--others", "--exclude-standard", "--", "."],
+            cwd=root, env=env, capture_output=True, timeout=5, check=True,
+        ).stdout
+        resolved_root = root.resolve()
+        staged: dict[bytes, list[bytes]] = {}
+        for line in staged_out.split(b"\0"):
+            if not line:
+                continue
+            meta, sep, name = line.partition(b"\t")
+            if not sep or not name:
+                return "unknown"
+            staged.setdefault(name, []).append(meta)
+        dirty = (set(dirty_out.split(b"\0")) | set(others_out.split(b"\0"))) - {b""}
+        parent_state: dict[Path, str] = {resolved_root: "ok"}
         digest = hashlib.sha256()
-        for name in sorted(set(result.stdout.split(b"\0")) - {b""}):
+        for name in sorted(set(staged) | dirty):
             relative = Path(os.fsdecode(name))
             if relative.parts[0] == ".vine":
                 continue
-            path = root / relative
-            # A nested Vine project has its own code state.
-            if find_root(path.parent) != root:
+            path = resolved_root / relative
+            parent = path.parent
+            state = parent_state.get(parent)
+            if state is None:
+                # Cache boundary validation per parent directory; nested Vine projects stay isolated.
+                if not parent.is_relative_to(resolved_root) or parent.resolve() != parent:
+                    state = "unsafe"
+                elif find_root(parent) != resolved_root:
+                    state = "nested"
+                else:
+                    state = "ok"
+                parent_state[parent] = state
+            if state == "nested":
                 continue
-            local_path(root, path)
+            if state == "unsafe":
+                return "unknown"
+            metas = staged.get(name)
+            if metas and any(m.startswith((b"160000 ", b"120000 ")) for m in metas):
+                return "unknown"
             digest.update(name + b"\0")
+            if metas and len(metas) == 1 and name not in dirty:
+                digest.update(b"idx:" + metas[0] + b"\0")
+                continue
+            if path.is_symlink() or (path.exists() and path.resolve() != path):
+                return "unknown"
             if not path.exists():
                 digest.update(b"deleted\0")
             elif path.is_file():
@@ -74,20 +120,21 @@ def _clip(text: str, budget: int, source: Path) -> str:
 
 
 def _terms(text: str) -> set[str]:
-    """Small deterministic keyword/path matcher, including Chinese word fragments."""
-    terms = set(re.findall(r"[a-z][a-z0-9_]{2,}", text.casefold()))
+    """Small deterministic keyword/path matcher, including 2-letter tokens and Chinese fragments."""
+    terms = set(re.findall(r"[a-z][a-z0-9_]+", text.casefold()))
     for phrase in re.findall(r"[\u4e00-\u9fff]{2,}", text):
         terms.update(phrase[i:i + 2] for i in range(len(phrase) - 1))
-    return terms - {"the", "and", "for", "with", "from", "this", "that", "task", "spec", "notes", "when", "should", "must"}
+    return terms - _STOP_TERMS
 
 
 def _conventions_view(raw: str, query: str, source: Path, *, brief: bool = False) -> str:
     visible = re.sub(r"(?m)^<!-- vine:rule:.*?-->\n?", "", raw)
     prefix, separator, _ = visible.partition("## Distilled Learnings & Technical Debt")
+    too_long = len(visible) > (BRIEF_CONVENTIONS_LIMIT if brief else 3500)
     core_view = (prefix.rstrip() + f"\n[Additional rules omitted. Read full source: {source}]"
-                 if brief and separator else visible)
+                 if brief and separator and too_long else visible)
     terms = _terms(query)
-    if not terms or (len(visible) <= 3500 and not (brief and separator)):
+    if not terms or not too_long:
         return core_view
     entries = []
     heading = ""
@@ -211,18 +258,25 @@ def context_data(root: Path, *, lightweight: bool = False, query: str = "") -> d
     if not lightweight:
         readme = next((p for p in (root / "README.md", root / "README", root / "README.rst") if p.is_file()), root / "README.md")
         purpose = re.sub(r"<[^>]+>", "", _read(root, readme))
-        add("Project purpose / use", purpose.lstrip(), readme, 1000)
+        purpose = re.sub(r"\[!\[[^\]]*\]\([^)]*\)\]\([^)]*\)|!\[[^\]]*\]\([^)]*\)", "", purpose)
+        purpose = re.sub(r"\n{3,}", "\n\n", purpose)
+        add("Project purpose / use", purpose.strip(), readme, 1000)
         architecture = vine / "spec/architecture.md"
         add("Architecture", _read(root, architecture), architecture, 1000)
     active_id = active_task_id(vine)
-    metadata, spec, notes, record = "", "", "", {}
+    metadata, task_title, spec, notes, record = "", "", "", "", {}
     if active_id:
         directory = vine / "tasks" / active_id
         metadata = _read(root, directory / "task.json")
+        try:
+            parsed_meta = json.loads(metadata or "{}")
+            task_title = str(parsed_meta.get("title", "")) if isinstance(parsed_meta, dict) else ""
+        except ValueError:
+            task_title = ""
         spec = _read(root, directory / "spec.md")
         notes = _read(root, directory / "notes.md")
         record = handoff(notes)
-    relevance = query or "\n".join((metadata, spec, str(record.get("next", ""))))
+    relevance = query or "\n".join((task_title, spec, str(record.get("next", ""))))
     conventions = vine / "spec/conventions.md"
     rules = _conventions_view(_read(root, conventions), relevance, conventions, brief=lightweight)
     add("Required engineering conventions", rules, conventions, 3500)

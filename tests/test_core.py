@@ -65,6 +65,45 @@ class TestVineCore(unittest.TestCase):
         VineProject.initialize(self.temp_dir, developer="alice", force=True)
         self.assertTrue(self.project.get_config()["auto_distill"])
 
+    def test_concurrent_update_config_preserves_both_updates(self):
+        import threading
+        import time
+
+        entered = threading.Event()
+        real_get = self.project.get_config
+
+        def slow_first_get():
+            cfg = real_get()
+            if not entered.is_set():
+                entered.set()
+                time.sleep(0.1)
+            return cfg
+
+        errors: list[Exception] = []
+
+        def writer(key: str, value: str):
+            try:
+                self.project.update_config({key: value})
+            except Exception as exc:  # pragma: no cover - surfaced by assertion below
+                errors.append(exc)
+
+        self.project.get_config = slow_first_get  # type: ignore[method-assign]
+        try:
+            first = threading.Thread(target=writer, args=("alpha", "one"))
+            second = threading.Thread(target=writer, args=("beta", "two"))
+            first.start()
+            self.assertTrue(entered.wait(timeout=2))
+            second.start()
+            first.join(timeout=5)
+            second.join(timeout=5)
+        finally:
+            self.project.get_config = real_get  # type: ignore[method-assign]
+
+        self.assertEqual(errors, [])
+        cfg = self.project.get_config()
+        self.assertEqual(cfg.get("alpha"), "one")
+        self.assertEqual(cfg.get("beta"), "two")
+
     def test_reinitialization_preserves_custom_specs(self):
         custom = {
             "conventions.md": b"# Custom rules\nKeep this project's contracts.\n",

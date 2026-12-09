@@ -68,13 +68,13 @@ Vine is useful for long-running changes, interrupted work, projects with several
 and teams that want readable task history and engineering rules. It also works with a single host.
 Small changes can use a free-session checkpoint without creating a task.
 
-### What's new in 0.4.0
+### What's new in 0.5.0
 
-- Automatic startup shows the current session's handoff or bound task and a short index of unfinished tasks. Run `vine context` for the wider project view or `vine context --json` before verification.
-- A finished, unblocked free session can save `next: []`. Bound tasks and blocked sessions still require a next action. When a session joins a task with existing progress, that task's current handoff remains authoritative.
-- The skills now ask for tests only when existing coverage would miss a concrete regression. Low-risk changes need no review waiver; review findings can be short. The completion workflow checks the named task before recording acceptance.
+- **Faster Git-index code fingerprinting & sharper context.** `code_state()` now uses Git index metadata plus working-tree diffs with per-parent boundary caching (order-of-magnitude faster on larger repos) while keeping nested `.vine/` isolation and symlink/submodule safety. Context excerpts keep short distilled conventions in lightweight recovery, match two-letter technical terms (`pi`, `ui`, `db`, `ci`), strip README badge noise, and score relevance from task titles rather than raw JSON keys.
+- **Safer upgrades, locking & rule parsing.** Vine-installed `AGENTS.md` and unedited `CLAUDE.md` now refresh via manifest hashes during `vine update` (edited `AGENTS.md` reports a conflict and stays untouched; pre-existing user entry files are never claimed). Install/update uses single-pass planning, preflights boundaries before taking `.vine/.write.lock`, and protects `config.json` and install/uninstall writes under the project OS lock. `vine-rules` distillation now parses only top-level fenced blocks and ignores outer Markdown fences, blockquotes, and indented examples.
+- **Stricter, faster `vine mem` & async Pi CLI.** Explicit foreign `cwd` transcripts no longer leak across lossy encoded directory collisions (e.g. `app/api` vs `app-api`), unchanged foreign transcripts are skipped via `.vine/.mem/ignored.json`, and Codex search deduplicates canonical messages against event mirrors. Pi `/vine` CLI commands now run asynchronously without blocking the event loop, and Pi rejects symlinked `.vine` roots consistently with the Python runtime.
 
-To upgrade an existing npm installation, run `npm install -g vine-harness@0.4.0`, then `vine update --dry-run` and `vine update` in each project. Existing `AGENTS.md` files are user-owned and are not overwritten.
+To upgrade an existing npm installation, run `npm install -g vine-harness@0.5.0`, then `vine update --dry-run` and `vine update` in each project. Pre-existing user `AGENTS.md` / `CLAUDE.md` files are never overwritten; Vine-installed `AGENTS.md` copies refresh when unedited or report a conflict when customized.
 
 ## Quick start
 
@@ -850,9 +850,11 @@ identity/pointer files. This one-time preparation also applies to `uninstall --d
 Vine tracks managed template hashes and merges only its commands into shared hook settings,
 preserving unrelated commands and group metadata. Edited retired files and unknown legacy files
 remain in place. An edited existing `.new` copy is kept and reported; merge or move it before retrying.
-Existing `AGENTS.md` remains user-owned, so incorporate new entry guidance yourself. `init --force`
-overwrites edited managed skills, hook scripts and the Pi extension. Task records, specs, explicit
-configuration and existing `AGENTS.md` / `CLAUDE.md` are retained. Use `update -n` to merge template
+Vine-installed `AGENTS.md` and unedited `CLAUDE.md` copies refresh safely on `vine update` (an edited
+Vine-installed `AGENTS.md` is kept and reported as a conflict), while pre-existing user `AGENTS.md` /
+`CLAUDE.md` files are never claimed or overwritten. `init --force` overwrites edited managed templates
+(skills, hook scripts, the Pi extension, and Vine-owned `AGENTS.md`). Task records, specs, explicit
+configuration and pre-existing user entry files are retained. Use `update -n` to merge template
 customizations, or keep a copy before deliberately forcing their replacement.
 
 To remove the project's integration while retaining its task/spec records:
@@ -980,13 +982,13 @@ Vine 本身不调用模型。模型和工具能力来自你已经使用的编程
 适合持续开发、容易中断的任务、多窗口协作，以及希望积累项目规范的个人或团队。只使用一种代理也可以；
 小改动可以保存在自由会话 checkpoint 中，不必为了保存进展创建任务。
 
-### 0.4.0 更新
+### 0.5.0 更新
 
-- 自动启动只展示当前会话的交接或绑定的任务，以及未完成任务的简短索引。需要项目全貌时运行 `vine context`，验证前运行 `vine context --json`。
-- 自由会话已完成且无阻塞时，可用 `next: []` 收尾；绑定任务或仍有阻塞时仍须写明下一步。自由会话加入已有进展的任务时，不会用自己的交接覆盖任务原有进度。
-- 只有现有测试抓不住具体回归时才补测试。低风险改动不必解释为何跳过正式审查，审查发现可以用一段话写清；完成指定任务前，先确认验收记录写入该任务。
+- **更快的 Git 索引代码指纹与更干净的上下文恢复**：`code_state()` 改用 Git 索引元数据加工作区 diff，并按父目录缓存边界校验（大仓库显著提速），同时保持嵌套 `.vine/` 隔离与符号链接/子模块安全降级。轻量恢复保留精简规范中的蒸馏经验，关键词检索支持两字母技术词（`pi`、`ui`、`db`、`ci` 等），README 摘要自动剔除徽章噪点，相关性改用任务标题而非原始 `task.json` 键名。
+- **更安全的托管升级、并发锁与规则解析**：由 Vine 安装并记录在清单中的 `AGENTS.md` 和未修改的 `CLAUDE.md` 现在可随 `vine update` 安全刷新（用户修改过的 `AGENTS.md` 报冲突并保留，原有用户入口文件永不覆盖或接管）。安装/更新改为单趟预检后执行，先做边界校验再获取 `.vine/.write.lock`，并为 `config.json` 与安装/卸载写入加上项目级 OS 锁。`vine-rules` 蒸馏改为顶层状态机解析，忽略外层代码块、引用块和缩进示例。
+- **更严格的 `vine mem` 隔离加速与异步 Pi CLI**：带有明确外部 `cwd` 的转录不再因有损目录编码碰撞（如 `app/api` 与 `app-api`）发生跨项目泄漏；未变动的跨项目转录通过 `.vine/.mem/ignored.json` 负缓存跳过头读；Codex 搜索对规范消息与事件镜像去重。Pi 的 `/vine` CLI 子命令改为异步执行不阻塞事件循环，并统一拒绝符号链接 `.vine` 根目录。
 
-已有 npm 安装可运行 `npm install -g vine-harness@0.4.0`，再在各项目内依次运行 `vine update --dry-run` 和 `vine update`。已有的 `AGENTS.md` 由用户维护，不会被覆盖。
+已有 npm 安装可运行 `npm install -g vine-harness@0.5.0`，再在各项目内依次运行 `vine update --dry-run` 和 `vine update`。原有用户自建的 `AGENTS.md` / `CLAUDE.md` 不会被覆盖；由 Vine 安装的 `AGENTS.md` 未修改时自动更新，修改过则报冲突保留。
 
 ### 安装与首次使用
 
@@ -1218,12 +1220,13 @@ vine update --dry-run
 vine update
 ```
 
-默认更新未修改的托管模板，已编辑内容报告冲突并保留；`-n` 生成 `.new` 供手动合并，`-f` 明确覆盖，
+默认更新未修改的托管模板（含由 Vine 安装的 `AGENTS.md` 与未编辑的 `CLAUDE.md`），已编辑内容报告冲突并保留，
+原有用户自建入口文件不会被接管或覆盖；`-n` 生成 `.new` 供手动合并，`-f` 明确覆盖，
 `-s` 跳过已有托管模板。更新只合并 Vine 自己的钩子命令，保留其他钩子与设置。
 
 `--dry-run` 预览托管模板替换和移除；旧布局项目可能先将 config 中的 `developer` / `active_task`
 迁入本地身份和指针文件，`uninstall --dry-run` 也会执行这项一次性准备。
-`init --force` 会覆盖已编辑的技能、hook 和 Pi 扩展，但保留任务、spec、显式配置及已有入口文件。
+`init --force` 会覆盖已编辑的托管模板（技能、hook、Pi 扩展及 Vine 托管的 `AGENTS.md`），但保留任务、spec、显式配置及用户自建入口文件。
 需要保留模板定制时使用 `update -n` 合并，强制替换前保存修改副本。
 
 保留任务规范和历史再移除项目适配器：

@@ -473,6 +473,76 @@ class TestProjectMemory(unittest.TestCase):
         self.assertTrue(self.project.get_config()["mem_inject"])
         self.assertEqual(cache.read_text(encoding="utf-8"), '{"sessions":{}}')
 
+    def test_code_state_git_index_fast_path_tracks_edits_deletes_and_boundaries(self):
+        subprocess.run(["git", "init", "-q", str(self.root)], check=True)
+        tracked = self.root / "app.py"
+        tracked.write_text("val = 1\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.root), "add", "app.py"], check=True)
+        staged = code_state(self.root)
+        self.assertNotEqual(staged, "unknown")
+
+        # Same-byte-length edit immediately after staging must change fingerprint (racy-git safe).
+        tracked.write_text("val = 2\n", encoding="utf-8")
+        dirty = code_state(self.root)
+        self.assertNotEqual(dirty, staged)
+
+        # Restoring exact content returns the identical fingerprint.
+        tracked.write_text("val = 1\n", encoding="utf-8")
+        self.assertEqual(code_state(self.root), staged)
+
+        # Deleting a tracked file in the working tree changes the fingerprint.
+        tracked.unlink()
+        self.assertNotEqual(code_state(self.root), staged)
+        tracked.write_text("val = 1\n", encoding="utf-8")
+
+        # Nested Vine project files are excluded from the parent fingerprint.
+        nested = self.root / "subproj"
+        VineProject.initialize(nested)
+        (nested / "inner.py").write_text("a = 1\n", encoding="utf-8")
+        self.assertEqual(code_state(self.root), staged)
+
+        # A tracked gitlink/submodule entry degrades safely to unknown.
+        subprocess.run(
+            ["git", "-C", str(self.root), "update-index", "--add", "--cacheinfo",
+             "160000,1111111111111111111111111111111111111111,vendor"],
+            check=True,
+        )
+        self.assertEqual(code_state(self.root), "unknown")
+
+    def test_context_retains_short_distilled_conventions_two_letter_terms_and_clean_readme(self):
+        (self.root / "README.md").write_text(
+            "# Demo\n\n"
+            "[![Build](https://example.com/ci.svg)](https://example.com/ci)\n"
+            "![Badge](https://example.com/badge.svg)\n\n"
+            "Actual project summary.\n",
+            encoding="utf-8",
+        )
+        conventions = self.project.spec_dir / "conventions.md"
+        conventions.write_text(
+            "# Conventions\n- Keep things simple.\n\n"
+            "## Distilled Learnings & Technical Debt\n"
+            "- Keep pi extension non-blocking on shell calls.\n",
+            encoding="utf-8",
+        )
+        full = context_data(self.root)["text"]
+        self.assertIn("Actual project summary.", full)
+        self.assertNotIn("https://example.com/ci.svg", full)
+        brief = context_data(self.root, lightweight=True)["text"]
+        self.assertIn("Keep pi extension non-blocking", brief)
+
+        # Long conventions still truncate in brief mode and match 2-letter query terms (`pi`).
+        conventions.write_text(
+            "# Conventions\n" + ("- Core baseline rule.\n" * 160)
+            + "\n## Distilled Learnings & Technical Debt\n"
+            + "- Keep pi extension non-blocking on shell calls.\n"
+            + ("- Unrelated database note.\n" * 40),
+            encoding="utf-8",
+        )
+        brief_long = context_data(self.root, lightweight=True)["text"]
+        self.assertNotIn("Keep pi extension non-blocking", brief_long)
+        queried = context_data(self.root, query="pi")["text"]
+        self.assertIn("Keep pi extension non-blocking", queried)
+
 
 if __name__ == "__main__":
     unittest.main()

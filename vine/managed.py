@@ -11,8 +11,9 @@ It is reported as a conflict and never overwritten or deleted.
 A recorded file that is no longer in the shipped templates (a layer dropped in a later
 version) is deleted by `sync` when the user has not edited it, and reported as
 `obsolete_kept` when they have. Those paths must be named explicitly in `retired`: the
-shipped set is conditional — `AGENTS.md` is only in it while the file is absent — so
-"absent from templates" can never be read as "no longer shipped".
+shipped set is conditional — `AGENTS.md` and `CLAUDE.md` are only included when absent
+or owned by the manifest — so "absent from templates" can never be read as "no longer
+shipped".
 
 Paths in the manifest are treated as untrusted: entries that do not resolve inside the
 project root are ignored, so a committed manifest can never reach outside the repo.
@@ -22,7 +23,8 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 
 from vine.assets.hooks.runtime import find_root, local_path, write_text_atomic
@@ -43,7 +45,7 @@ def hash_text(text: str) -> str:
     return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
 
 
-def _local_hash(target: Path) -> str | None:
+def local_hash(target: Path) -> str | None:
     """Hash of a file's current text, or None when it cannot be read."""
     try:
         return hash_text(target.read_text(encoding="utf-8"))
@@ -120,9 +122,8 @@ def save_manifest(root: Path, hashes: dict[str, str]) -> None:
     write_text_atomic(path, json.dumps(payload, indent=2) + "\n")
 
 
-def classify(root: Path, manifest: dict[str, str], relpath: str, content: str) -> str:
-    """One of: new, identical, outdated, modified."""
-    target = project_path(root, relpath)
+def _classify_target(target: Path, manifest: Mapping[str, str], relpath: str, content: str) -> str:
+    """Classify an already-validated installation target."""
     if not target.exists():
         return "new"
     try:
@@ -135,6 +136,118 @@ def classify(root: Path, manifest: dict[str, str], relpath: str, content: str) -
     if recorded and hash_text(local) == recorded:
         return "outdated"
     return "modified"
+
+
+def classify(root: Path, manifest: Mapping[str, str], relpath: str, content: str) -> str:
+    """One of: new, identical, outdated, modified."""
+    return _classify_target(project_path(root, relpath), manifest, relpath, content)
+
+
+@dataclass
+class SyncPlan:
+    """Pre-validated file writes and retirements for a single managed sync pass."""
+
+    result: dict[str, list[str]]
+    manifest: dict[str, str]
+    writes: list[tuple[Path, str]]
+    removals: list[tuple[str, Path]]
+
+
+def plan_sync(
+    root: Path,
+    templates: dict[str, str],
+    mode: str = MODE_SAFE,
+    retired: Sequence[str] = (),
+    manifest: Mapping[str, str] | None = None,
+) -> SyncPlan:
+    """Validate and classify all managed and retired paths without writing to disk."""
+    next_manifest = dict(load_manifest(root) if manifest is None else manifest)
+    # Validate the whole batch before any write can occur, including retirements and
+    # conflict sidecars. A late invalid destination must not leave a partial update.
+    targets = {relpath: project_path(root, relpath) for relpath in sorted(templates)}
+    retired_paths = {relpath: project_path(root, relpath) for relpath in sorted(set(retired))}
+    result: dict[str, list[str]] = {
+        "created": [],
+        "updated": [],
+        "conflicts": [],
+        "new_copies": [],
+        "identical": [],
+        "removed": [],
+        "obsolete_kept": [],
+    }
+    writes: list[tuple[Path, str]] = []
+    removals: list[tuple[str, Path]] = []
+
+    for relpath, target in targets.items():
+        content = templates[relpath]
+        status = _classify_target(target, next_manifest, relpath, content)
+
+        if status == "identical":
+            result["identical"].append(relpath)
+            next_manifest[relpath] = hash_text(content)
+            continue
+
+        write = status == "new" or mode == MODE_FORCE
+        if status == "outdated":
+            write = mode in (MODE_SAFE, MODE_FORCE)
+
+        if write:
+            writes.append((target, content))
+            next_manifest[relpath] = hash_text(content)
+            result["created" if status == "new" else "updated"].append(relpath)
+        elif mode == MODE_CREATE_NEW:
+            new_relpath = f"{relpath}.new"
+            new_target = project_path(root, new_relpath)
+            new_status = _classify_target(new_target, next_manifest, new_relpath, content)
+            if new_status == "modified":
+                result["conflicts"].append(new_relpath)
+                continue
+            if new_status == "identical":
+                result["identical"].append(new_relpath)
+                continue
+            writes.append((new_target, content))
+            # Recorded like any other file Vine wrote, so `vine uninstall` deletes
+            # it (or reports it) instead of leaving the .new copy behind forever.
+            next_manifest[new_relpath] = hash_text(content)
+            result["new_copies"].append(new_relpath)
+        else:
+            result["conflicts"].append(relpath)
+
+    # Retired templates: paths Vine shipped in an earlier version and no longer writes.
+    # An unedited one is Vine's to delete; an edited one has become the user's file and
+    # is kept even under --force, so a removal can never destroy user content.
+    #
+    # A legacy filename alone is not ownership evidence. Keep unknown copies and
+    # retain the original hash of edited copies so repeated updates stay safe.
+    if retired_paths and mode != MODE_SKIP_ALL:
+        for relpath, target in retired_paths.items():
+            recorded = next_manifest.get(relpath)
+            if not target.exists():
+                next_manifest.pop(relpath, None)
+                continue
+            if recorded is None or local_hash(target) != recorded:
+                result["obsolete_kept"].append(relpath)
+                continue
+            removals.append((relpath, target))
+            result["removed"].append(relpath)
+
+    return SyncPlan(result=result, manifest=next_manifest, writes=writes, removals=removals)
+
+
+def apply_sync(root: Path, plan: SyncPlan) -> dict[str, list[str]]:
+    """Execute a pre-validated sync plan and persist the updated manifest."""
+    for target, content in plan.writes:
+        write_text_atomic(target, content)
+    for relpath, target in plan.removals:
+        try:
+            target.unlink()
+        except OSError:
+            plan.result["removed"].remove(relpath)
+            continue
+        _prune_empty_parents(root, target.parent)
+        plan.manifest.pop(relpath, None)
+    save_manifest(root, plan.manifest)
+    return plan.result
 
 
 def sync(
@@ -150,88 +263,10 @@ def sync(
     conflicts (untouched user edits) / new_copies / identical, plus removed and
     obsolete_kept for paths named in `retired` that Vine used to ship.
     """
-    manifest = load_manifest(root)
-    # Validate the whole batch before the first mutation, including retirement and
-    # conflict copies. A late invalid destination must not leave a partial update.
-    for relpath in [*templates, *retired]:
-        project_path(root, relpath)
-    if mode == MODE_CREATE_NEW:
-        for relpath, content in templates.items():
-            if classify(root, manifest, relpath, content) in ("outdated", "modified"):
-                project_path(root, f"{relpath}.new")
-    result: dict[str, list[str]] = {
-        "created": [],
-        "updated": [],
-        "conflicts": [],
-        "new_copies": [],
-        "identical": [],
-        "removed": [],
-        "obsolete_kept": [],
-    }
-
-    for relpath, content in sorted(templates.items()):
-        status = classify(root, manifest, relpath, content)
-
-        if status == "identical":
-            result["identical"].append(relpath)
-            manifest[relpath] = hash_text(content)
-            continue
-
-        write = status == "new" or mode == MODE_FORCE
-        if status == "outdated":
-            write = mode in (MODE_SAFE, MODE_FORCE)
-
-        if write:
-            if not dry_run:
-                write_text_atomic(project_path(root, relpath), content)
-                manifest[relpath] = hash_text(content)
-            result["created" if status == "new" else "updated"].append(relpath)
-        elif mode == MODE_CREATE_NEW:
-            new_relpath = f"{relpath}.new"
-            new_status = classify(root, manifest, new_relpath, content)
-            if new_status == "modified":
-                result["conflicts"].append(new_relpath)
-                continue
-            if new_status == "identical":
-                result["identical"].append(new_relpath)
-                continue
-            if not dry_run:
-                write_text_atomic(project_path(root, new_relpath), content)
-                # Recorded like any other file Vine wrote, so `vine uninstall` deletes
-                # it (or reports it) instead of leaving the .new copy behind forever.
-                manifest[new_relpath] = hash_text(content)
-            result["new_copies"].append(new_relpath)
-        else:
-            result["conflicts"].append(relpath)
-
-    # Retired templates: paths Vine shipped in an earlier version and no longer writes.
-    # An unedited one is Vine's to delete; an edited one has become the user's file and
-    # is kept even under --force, so a removal can never destroy user content.
-    #
-    # A legacy filename alone is not ownership evidence. Keep unknown copies and
-    # retain the original hash of edited copies so repeated updates stay safe.
-    if retired and mode != MODE_SKIP_ALL:
-        for relpath in sorted(set(retired)):
-            recorded = manifest.get(relpath)
-            target = project_path(root, relpath)
-            if not target.exists():
-                manifest.pop(relpath, None)
-                continue
-            if recorded is None or _local_hash(target) != recorded:
-                result["obsolete_kept"].append(relpath)
-                continue
-            if not dry_run:
-                try:
-                    target.unlink()
-                except OSError:
-                    continue
-                _prune_empty_parents(root, target.parent)
-            manifest.pop(relpath, None)
-            result["removed"].append(relpath)
-
-    if not dry_run:
-        save_manifest(root, manifest)
-    return result
+    plan = plan_sync(root, templates, mode=mode, retired=retired)
+    if dry_run:
+        return plan.result
+    return apply_sync(root, plan)
 
 
 def plan_uninstall(root: Path) -> dict[str, list[str]]:
@@ -243,7 +278,7 @@ def plan_uninstall(root: Path) -> dict[str, list[str]]:
         target = project_path(root, relpath)
         if not target.exists():
             continue
-        if _local_hash(target) == recorded:
+        if local_hash(target) == recorded:
             plan["managed"].append(relpath)
         else:
             plan["modified"].append(relpath)
