@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 from functools import wraps
 
-from vine.assets.hooks.runtime import active_task_id, find_root, local_path, project_lock, task_pointer, write_text_atomic
+from vine.assets.hooks.runtime import WRITE_LOCK, active_task_id, find_root, local_path, project_lock, task_pointer, write_text_atomic
 from vine.assets.hooks.records import migrate_free_handoff, read_record
 from vine.managed import project_path
 
@@ -30,6 +30,7 @@ PACKAGE_PATH_FILE = ".package-path"
 GITIGNORE_BEGIN = "# >>> vine local state (per machine, never commit) >>>"
 GITIGNORE_END = "# <<< vine local state <<<"
 GITIGNORE_LINES = (
+    f"/{WRITE_LOCK}",
     ".vine/.developer",
     ".vine/.current-task",
     ".vine/.sessions/",
@@ -155,30 +156,36 @@ class VineProject:
     ) -> VineProject:
         """Create a new .vine project skeleton; existing user files are never replaced."""
         project = cls(root_dir)
-        if project.vine_dir.resolve() != project.vine_dir:
-            raise RuntimeError(f"Not a project-local record: {project.vine_dir}")
-        if project.vine_dir.exists() and not force:
-            return project
+        project.root_dir.mkdir(parents=True, exist_ok=True)
+        with project_lock(project.vine_dir, require_state=False):
+            project._initialize(developer, force)
+        return project
 
-        project.vine_dir.mkdir(parents=True, exist_ok=True)
+    def _initialize(self, developer: str | None, force: bool) -> None:
+        if self.vine_dir.resolve() != self.vine_dir:
+            raise RuntimeError(f"Not a project-local record: {self.vine_dir}")
+        if self.vine_dir.exists() and not force:
+            return
+
+        self.vine_dir.mkdir(parents=True, exist_ok=True)
         # Validate the whole skeleton before following any existing directory or file.
-        for path in (project.tasks_dir, project.archive_dir, project.spec_dir,
-                     project.workspace_dir, project.hooks_dir, project.config_path,
-                     project.version_file, project.developer_file, project.root_dir / ".gitignore",
-                     project.spec_dir / "architecture.md", project.spec_dir / "conventions.md",
-                     project.workspace_dir / "journal.md"):
-            local_path(project.root_dir, path)
+        for path in (self.tasks_dir, self.archive_dir, self.spec_dir,
+                     self.workspace_dir, self.hooks_dir, self.config_path,
+                     self.version_file, self.developer_file, self.root_dir / ".gitignore",
+                     self.spec_dir / "architecture.md", self.spec_dir / "conventions.md",
+                     self.workspace_dir / "journal.md"):
+            local_path(self.root_dir, path)
 
         # Create directories. `spec/adr/` and `spec/glossary.md` are created lazily, on
         # the first ADR or the first resolved term: a new project should not open with
         # half-empty files nobody has anything to put in yet.
         for d in [
-            project.vine_dir,
-            project.tasks_dir,
-            project.archive_dir,
-            project.spec_dir,
-            project.workspace_dir,
-            project.hooks_dir,
+            self.vine_dir,
+            self.tasks_dir,
+            self.archive_dir,
+            self.spec_dir,
+            self.workspace_dir,
+            self.hooks_dir,
         ]:
             d.mkdir(parents=True, exist_ok=True)
 
@@ -195,19 +202,17 @@ class VineProject:
             "mem_recent": 3,  # how many past sessions to summarise
             "platforms": [],
         }
-        _write_json_object(project.config_path, {**default_config, **project.get_config()})
+        _write_json_object(self.config_path, {**default_config, **self.get_config()})
 
-        project.write_version()
+        self.write_version()
         if developer:
-            project.set_developer(developer)
-        project.ensure_gitignore()
+            self.set_developer(developer)
+        self.ensure_gitignore()
 
         # Initialize default specs if missing
-        project._init_default_specs()
+        self._init_default_specs()
         # Initialize default workspace journal
-        project._init_workspace()
-
-        return project
+        self._init_workspace()
 
     def _init_default_specs(self) -> None:
         """Create baseline specification files."""
@@ -272,13 +277,13 @@ class VineProject:
     # Per-machine state: version, developer identity, active task pointer
     # -------------------------------------------------------------------------
 
+    @_locked
     def write_version(self, version: str | None = None) -> None:
         """Record the Vine version this project was last synced with."""
         if version is None:
             from vine import __version__
 
             version = __version__
-        self.vine_dir.mkdir(parents=True, exist_ok=True)
         write_text_atomic(local_path(self.root_dir, self.version_file), f"{version}\n")
 
     def read_version(self) -> str | None:
@@ -294,9 +299,9 @@ class VineProject:
         legacy = self.get_config().get("developer")
         return str(legacy) if legacy else None
 
+    @_locked
     def set_developer(self, name: str) -> None:
         """Record this machine's developer name in a gitignored file."""
-        self.vine_dir.mkdir(parents=True, exist_ok=True)
         write_text_atomic(local_path(self.root_dir, self.developer_file), f"{name.strip()}\n")
 
     def get_active_task_id(self) -> str | None:
@@ -345,10 +350,10 @@ class VineProject:
             updated = existing[:start] + block + existing[end:]
             if updated == existing:
                 return False
-            gitignore.write_text(updated, encoding="utf-8")
+            write_text_atomic(gitignore, updated)
             return True
         separator = "\n" if existing.endswith("\n") or not existing else "\n\n"
-        gitignore.write_text(f"{existing}{separator}{block}\n", encoding="utf-8")
+        write_text_atomic(gitignore, f"{existing}{separator}{block}\n")
         return True
 
     # -------------------------------------------------------------------------
@@ -369,11 +374,14 @@ class VineProject:
         slug_str = slugify(slug or title)
         task_id = f"{date_str}-{slug_str}"
 
-        task_path = local_path(self.root_dir, self.tasks_dir / task_id)
+        if auto_activate:
+            local_path(self.root_dir, self.current_task_file)
+
         # Avoid duplicate folder names by appending suffix if needed
         counter = 1
         base_id = task_id
         while True:
+            task_path = local_path(self.root_dir, self.tasks_dir / task_id)
             if not any(self.archive_dir.glob(f"*/{task_id}")):
                 try:
                     task_path.mkdir(parents=True)
@@ -381,7 +389,6 @@ class VineProject:
                 except FileExistsError:
                     pass  # Another session may have claimed the same title.
             task_id = f"{base_id}-{counter}"
-            task_path = self.tasks_dir / task_id
             counter += 1
 
         task_data = {
@@ -392,8 +399,6 @@ class VineProject:
             "created_at": datetime.now(timezone.utc).isoformat(),
             "updated_at": datetime.now(timezone.utc).isoformat(),
         }
-
-        _write_json_object(task_path / "task.json", task_data)
 
         # Create unified spec.md (merging PRD, Design, Acceptance)
         spec_content = (
@@ -415,15 +420,28 @@ class VineProject:
             "- [ ] Observable outcome 1\n"
             "- [ ] How to verify that outcome (reuse existing checks where sufficient)\n"
         )
-        (task_path / "spec.md").write_text(spec_content, encoding="utf-8")
-
-        # Create notes.md for execution log & shortcuts
         notes_content = _initial_task_notes(title)
-        (task_path / "notes.md").write_text(notes_content, encoding="utf-8")
+        spec_path = task_path / "spec.md"
+        notes_path = task_path / "notes.md"
+        metadata = task_path / "task.json"
 
-        if auto_activate:
-            migrate_free_handoff(self.root_dir, task_path, notes_content)
-            self.set_active_task_id(task_id)
+        previous_journal = None
+        try:
+            write_text_atomic(spec_path, spec_content)
+            write_text_atomic(notes_path, notes_content)
+            if auto_activate:
+                previous_journal = migrate_free_handoff(self.root_dir, task_path, notes_content)
+            _write_json_object(metadata, task_data)
+            if auto_activate:
+                self.set_active_task_id(task_id)
+        except (OSError, RuntimeError, ValueError):
+            # Restore the original handoff before removing its migrated copy.
+            if previous_journal is not None:
+                write_text_atomic(*previous_journal)
+            for path in (metadata, notes_path, spec_path):
+                path.unlink(missing_ok=True)
+            task_path.rmdir()
+            raise
 
         return task_data
 

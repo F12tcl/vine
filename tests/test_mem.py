@@ -29,6 +29,7 @@ from unittest.mock import patch
 
 import vine.mem as mem
 from vine import cli
+from vine.assets.hooks.context import context_data
 from vine.core import GITIGNORE_LINES, PACKAGE_PATH_FILE, VineProject
 
 PACKAGE_DIR = Path(__file__).resolve().parent.parent
@@ -1085,6 +1086,24 @@ class TestMemCLI(MemFixture):
         shown = self.run_cli(["mem", "show", hits[0]["session"]])
         self.assertEqual(shown.returncode, 0, shown.stderr)
         self.assertIn("Ship the memory feature", shown.stdout)
+
+    def test_filtered_search_keeps_the_configured_cache_and_startup_snippets(self):
+        pi_session = self.pi_session(summary="Codex adapter reviewed from Pi")
+        VineProject(self.project).update_config({"platforms": ["codex", "pi"], "mem_inject": True})
+        refreshed = self.run_cli(["mem", "refresh", "--full"])
+        self.assertEqual(refreshed.returncode, 0, refreshed.stderr)
+        cached = mem.load_cache(self.project)["sessions"]
+        self.assertEqual({entry["source"] for entry in cached.values()}, {"codex", "pi"})
+
+        for source, query in (("codex", "codex adapter"), ("claude", "memory feature")):
+            with self.subTest(source=source):
+                result = self.run_cli(["mem", "search", query, "--source", source, "--json"])
+                self.assertEqual(result.returncode, 0, result.stderr)
+                hits = json.loads(result.stdout)["hits"]
+                self.assertEqual({hit["source"] for hit in hits}, {source})
+                self.assertEqual(mem.load_cache(self.project)["sessions"], cached)
+
+        self.assertIn(cached[str(pi_session)]["summary"], context_data(self.project, lightweight=True)["text"])
 
     def test_mem_show_accepts_a_transcript_path(self):
         self.run_cli(["mem", "refresh", "--full"])

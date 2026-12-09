@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 from collections import Counter
@@ -13,11 +14,11 @@ from pathlib import Path
 sys.dont_write_bytecode = True
 
 if __package__:
-    from .runtime import active_task_id, find_root, local_path, read_json, read_text, revision, session_id
-    from .records import checkpoint_base, handoff, journal_spans, markdown_lines, validate_reflection
+    from .runtime import WRITE_LOCK, active_task_id, find_root, local_path, read_json, read_text, revision, session_id
+    from .records import checkpoint_target, handoff, journal_spans, markdown_lines, read_record, validate_reflection
 else:
-    from runtime import active_task_id, find_root, local_path, read_json, read_text, revision, session_id
-    from records import checkpoint_base, handoff, journal_spans, markdown_lines, validate_reflection
+    from runtime import WRITE_LOCK, active_task_id, find_root, local_path, read_json, read_text, revision, session_id
+    from records import checkpoint_target, handoff, journal_spans, markdown_lines, read_record, validate_reflection
 
 CONTEXT_BUDGET = 18000  # Characters, including paths and omission notices.
 BRIEF_CONVENTIONS_LIMIT = 2800
@@ -31,8 +32,8 @@ _STOP_TERMS = {
 def code_state(root: Path) -> str:
     """Content fingerprint of Git-tracked and nonignored files inside this project.
 
-    .vine holds records, not code. Never touch the index, follow links, or use a
-    parent/nested project's files. Missing Git or unreadable files means unknown.
+    Git enumerates paths. The working tree supplies the bytes and permissions
+    even when Git's index flags or stat cache hide changes from git diff.
     """
     env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0"}
     try:
@@ -40,29 +41,27 @@ def code_state(root: Path) -> str:
             ["git", "ls-files", "-z", "--stage", "--", "."],
             cwd=root, env=env, capture_output=True, timeout=5, check=True,
         ).stdout
-        dirty_out = subprocess.run(
-            ["git", "diff", "-z", "--name-only", "--no-ext-diff", "--no-textconv", "--", "."],
-            cwd=root, env=env, capture_output=True, timeout=5, check=True,
-        ).stdout
         others_out = subprocess.run(
             ["git", "ls-files", "-z", "--others", "--exclude-standard", "--", "."],
             cwd=root, env=env, capture_output=True, timeout=5, check=True,
         ).stdout
         resolved_root = root.resolve()
-        staged: dict[bytes, list[bytes]] = {}
+        paths = set(others_out.split(b"\0")) - {b""}
+        linked = set()
         for line in staged_out.split(b"\0"):
             if not line:
                 continue
             meta, sep, name = line.partition(b"\t")
             if not sep or not name:
                 return "unknown"
-            staged.setdefault(name, []).append(meta)
-        dirty = (set(dirty_out.split(b"\0")) | set(others_out.split(b"\0"))) - {b""}
+            paths.add(name)
+            if meta.startswith((b"160000 ", b"120000 ")):
+                linked.add(name)
         parent_state: dict[Path, str] = {resolved_root: "ok"}
         digest = hashlib.sha256()
-        for name in sorted(set(staged) | dirty):
+        for name in sorted(paths):
             relative = Path(os.fsdecode(name))
-            if relative.parts[0] == ".vine":
+            if relative.parts[0] in (".vine", WRITE_LOCK):
                 continue
             path = resolved_root / relative
             parent = path.parent
@@ -78,27 +77,20 @@ def code_state(root: Path) -> str:
                 parent_state[parent] = state
             if state == "nested":
                 continue
-            if state == "unsafe":
+            if state == "unsafe" or name in linked:
                 return "unknown"
-            metas = staged.get(name)
-            if metas and any(m.startswith((b"160000 ", b"120000 ")) for m in metas):
-                return "unknown"
-            digest.update(name + b"\0")
-            if metas and len(metas) == 1 and name not in dirty:
-                digest.update(b"idx:" + metas[0] + b"\0")
+            try:
+                metadata = path.lstat()
+            except (FileNotFoundError, NotADirectoryError):
+                # An absent path contributes nothing, including after staging its deletion.
                 continue
-            if path.is_symlink() or (path.exists() and path.resolve() != path):
+            if not stat.S_ISREG(metadata.st_mode):
                 return "unknown"
-            if not path.exists():
-                digest.update(b"deleted\0")
-            elif path.is_file():
-                digest.update(str(path.stat().st_mode).encode() + b"\0")
-                with path.open("rb") as handle:
-                    for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-                        digest.update(chunk)
-                digest.update(b"\0")
-            else:
-                return "unknown"  # e.g. a submodule; don't claim its contents were checked.
+            contents = hashlib.sha256()
+            with path.open("rb") as handle:
+                for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                    contents.update(chunk)
+            digest.update(name + b"\0" + str(metadata.st_mode).encode() + b"\0" + contents.digest())
         return "sha256:" + digest.hexdigest()
     except (OSError, RuntimeError, subprocess.SubprocessError):
         return "unknown"
@@ -233,8 +225,14 @@ def context_data(root: Path, *, lightweight: bool = False, query: str = "") -> d
     state = "unknown" if lightweight else code_state(root)
     identity = session_id()
     data = {"root": str(root), "session": identity, "code_state": state}
+    checkpoint_path = checkpoint_text = None
     try:
-        data["checkpoint"] = checkpoint_base(root)
+        checkpoint_path = checkpoint_target(root)
+        checkpoint_text = read_record(checkpoint_path)
+        data["checkpoint"] = {
+            "target": checkpoint_path.relative_to(root).as_posix(),
+            "base_revision": revision(checkpoint_text),
+        }
         checkpoint = json.dumps(data["checkpoint"], ensure_ascii=False)
     except (OSError, RuntimeError, UnicodeError) as exc:
         data["checkpoint"] = None
@@ -274,7 +272,9 @@ def context_data(root: Path, *, lightweight: bool = False, query: str = "") -> d
         except ValueError:
             task_title = ""
         spec = _read(root, directory / "spec.md")
-        notes = _read(root, directory / "notes.md")
+        notes_path = directory / "notes.md"
+        notes = (checkpoint_text if checkpoint_path == notes_path and checkpoint_text is not None
+                 else _read(root, notes_path))
         record = handoff(notes)
     relevance = query or "\n".join((task_title, spec, str(record.get("next", ""))))
     conventions = vine / "spec/conventions.md"
@@ -300,7 +300,7 @@ def context_data(root: Path, *, lightweight: bool = False, query: str = "") -> d
     else:
         parts.append("## No bound task\nFree session; unfinished project work is listed below.")
 
-    rows = []
+    shown, used, omitted = [], 0, 0
     for directory in sorted((vine / "tasks").glob("*")):
         if directory.name == active_id:
             continue
@@ -310,31 +310,32 @@ def context_data(root: Path, *, lightweight: bool = False, query: str = "") -> d
             continue
         if not isinstance(task, dict) or not task or task.get("status") in ("done", "archived"):
             continue
-        title = f"- {task.get('title', directory.name)} [{task.get('status', '?')}] ID: {directory.name}"
-        if lightweight:
-            rows.append(title)
+        row = f"- {task.get('title', directory.name)} [{task.get('status', '?')}] ID: {directory.name}"
+        if omitted or used + len(row) > 2000:
+            omitted += 1
             continue
-        notes = _read(root, directory / "notes.md")
-        record = handoff(notes)
-        next_steps = record.get("next", [])
-        next_text = "; ".join(str(v) for v in next_steps) if isinstance(next_steps, list) else ""
-        if not next_text:
-            match = re.search(r"(?im)^-?\s*Next:\s*(.*)", notes)
-            next_text = match[1] if match else "Read task notes to determine next action."
-        rows.append(f"{title}\n  Next: {next_text[:250]}\n  Records: {directory} (task.json, spec.md, notes.md)")
-    shown, used = [], 0
-    for row in rows:
+        if not lightweight:
+            notes = _read(root, directory / "notes.md")
+            record = handoff(notes)
+            next_steps = record.get("next", [])
+            next_text = "; ".join(str(v) for v in next_steps) if isinstance(next_steps, list) else ""
+            if not next_text:
+                match = re.search(r"(?im)^-?\s*Next:\s*(.*)", notes)
+                next_text = match[1] if match else "Read task notes to determine next action."
+            row += f"\n  Next: {next_text[:250]}\n  Records: {directory} (task.json, spec.md, notes.md)"
         if used + len(row) > 2000:
-            break
+            omitted += 1
+            continue
         shown.append(row)
         used += len(row) + 1
-    if len(shown) < len(rows):
-        shown.append(f"[Omitted {len(rows) - len(shown)} unfinished tasks. Full sources: {vine / 'tasks'}; vine task list]")
+    if omitted:
+        shown.append(f"[Omitted {omitted} unfinished tasks. Full sources: {vine / 'tasks'}; vine task list]")
     add("Other unfinished tasks", "\n".join(shown) or "None.", vine / "tasks", 2300)
 
     journal = vine / "workspace/journal.md"
     if not lightweight or (identity and not active_id):
-        raw = _read(root, journal)
+        raw = (checkpoint_text if checkpoint_path == journal and checkpoint_text is not None
+               else _read(root, journal))
         entries = list(journal_spans(raw))
         if identity and not active_id:
             own = revision(identity)

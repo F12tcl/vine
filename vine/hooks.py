@@ -11,11 +11,13 @@ import contextlib
 import shutil
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Literal
 
 from vine.assets import agents_md, read_asset
 from vine.assets.hooks.runtime import project_lock, write_text_atomic
-from vine.core import PACKAGE_PATH_FILE, VINE_DIR
+from vine.core import CONFIG_FILE, PACKAGE_PATH_FILE, VERSION_FILE, VINE_DIR, VineProject
 from vine.managed import (
+    HASHES_FILE,
     MODE_CREATE_NEW,
     MODE_FORCE,
     MODE_SAFE,
@@ -75,18 +77,6 @@ def write_package_path(project_root: Path) -> None:
         write_text_atomic(path, str(package_root))
 
 
-@contextlib.contextmanager
-def _maybe_lock(project_root: Path, active: bool):
-    """Acquire the project write lock when mutating an initialized project."""
-    if active:
-        state = project_path(project_root, VINE_DIR)
-        if state.is_dir():
-            with project_lock(state):
-                yield
-                return
-    yield
-
-
 def _preflight_install_paths(
     project_root: Path,
     selected: Sequence[str],
@@ -100,6 +90,7 @@ def _preflight_install_paths(
     for relpath in (
         AGENTS_FILE,
         CLAUDE_FILE,
+        HASHES_FILE,
         f"{VINE_DIR}/{PACKAGE_PATH_FILE}",
         *base_templates,
         *retired,
@@ -115,20 +106,41 @@ def install_hooks(
     platforms: Sequence[str] | None = None,
     mode: str = MODE_SAFE,
     dry_run: bool = False,
+    *,
+    operation: Literal["configure", "update"] | None = None,
 ) -> dict:
     """Bring a project's platform files in line with the shipped assets.
 
+    CLI operations also persist the version and, when configuring, the platform union.
     Returns: platforms, merged, pending_merged, skipped_merged, plus the results of
     the managed-file sync (created / updated / conflicts / new_copies / identical).
     """
     if mode not in MODES:
         raise ValueError(f"Unknown mode {mode!r}; expected one of {MODES}")
 
-    selected = select_platforms(project_root, platforms)
+    project = VineProject(project_root)
+    project_root = project.root_dir
+
+    def selection() -> list[str]:
+        requested = project.get_config().get("platforms") if operation == "update" else platforms
+        return select_platforms(project_root, requested)
+
+    selected = selection()
     retired = retired_templates()
     templates = _preflight_install_paths(project_root, selected, retired)
+    if operation:
+        for relpath in (f"{VINE_DIR}/{CONFIG_FILE}", f"{VINE_DIR}/{VERSION_FILE}", ".gitignore"):
+            project_path(project_root, relpath)
 
-    with _maybe_lock(project_root, not dry_run):
+    lock = contextlib.nullcontext() if dry_run else project_lock(
+        project.vine_dir, require_state=bool(operation) or project.vine_dir.is_dir(),
+    )
+    with lock:
+        if not dry_run:
+            current = selection()
+            if current != selected:
+                selected = current
+                templates = _preflight_install_paths(project_root, selected, retired)
         result: dict = {
             "platforms": selected,
             "merged": [],
@@ -188,22 +200,22 @@ def install_hooks(
         apply_retired_merged_plan(retired_updates)
         result.update(apply_sync(project_root, sync_plan))
         write_package_path(project_root)
+        if operation == "configure":
+            configured = set(project.get_config().get("platforms", []))
+            project.update_config({"platforms": sorted(configured | set(selected))})
+        if operation:
+            project.ensure_gitignore()
+            project.write_version()
         return result
 
 
-def uninstall_hooks(
-    project_root: Path,
-    keep_state: bool = False,
-    dry_run: bool = False,
-) -> dict:
-    """Remove unedited managed files; retain state containing protected edits."""
-    project_root = project_root.resolve()
+def _uninstall_plan(project_root: Path, keep_state: bool) -> dict:
     state = project_path(project_root, VINE_DIR)
     plan = plan_uninstall(project_root)
     merged = merged_surfaces_with_vine_hooks(project_root)
 
     result = {
-        "deleted": [],
+        "deleted": plan["managed"],
         "merged": merged,
         "modified": plan["modified"],
         "state_removed": False,
@@ -211,6 +223,7 @@ def uninstall_hooks(
         "state_dir": ".vine",
     }
     remove_state = not keep_state and not result["state_preserved"] and state.exists()
+    result["state_removed"] = remove_state
     if remove_state:
         # Validate before rmtree can recurse into links or a nested project, and
         # before removing any managed files outside state.
@@ -221,27 +234,38 @@ def uninstall_hooks(
                 if path.is_dir():
                     pending.append(path)
 
+    return result
+
+
+def uninstall_hooks(
+    project_root: Path,
+    keep_state: bool = False,
+    dry_run: bool = False,
+) -> dict:
+    """Remove unedited managed files; retain state containing protected edits."""
+    project_root = project_root.resolve()
+    result = _uninstall_plan(project_root, keep_state)
     if dry_run:
-        result["deleted"] = plan["managed"]
-        result["state_removed"] = remove_state
         return result
 
-    with _maybe_lock(project_root, True):
+    with project_lock(project_root / VINE_DIR, require_state=False):
+        result = _uninstall_plan(project_root, keep_state)
+        remove_state = result["state_removed"]
+        result["state_removed"] = False
         result["deleted"], result["modified"] = apply_uninstall(project_root)
         remove_merged_surfaces(project_root)
 
         # Recheck the protected set returned by apply_uninstall as well as the preview.
         result["state_preserved"] = any(path.startswith(f"{VINE_DIR}/") for path in result["modified"])
 
-    # Release .vine/.write.lock before removing .vine/ (Windows keeps open files locked).
-    if remove_state and not result["state_preserved"]:
-        try:
-            shutil.rmtree(project_path(project_root, VINE_DIR))
-        except OSError:
-            # Already gone, or not removable on this platform: report the truth.
-            pass
-        else:
-            result["state_removed"] = True
+        if remove_state and not result["state_preserved"]:
+            try:
+                shutil.rmtree(project_path(project_root, VINE_DIR))
+            except OSError:
+                # Already gone, or not removable on this platform: report the truth.
+                pass
+            else:
+                result["state_removed"] = True
 
     return result
 

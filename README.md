@@ -68,6 +68,17 @@ Vine is useful for long-running changes, interrupted work, projects with several
 and teams that want readable task history and engineering rules. It also works with a single host.
 Small changes can use a free-session checkpoint without creating a task.
 
+### What's new in 0.5.1
+
+- **Verification matches the files on disk.** `code_state()` hashes the bytes and modes of Git-tracked and nonignored working files instead of trusting Git index metadata, so `assume-unchanged`, `skip-worktree` and staging unchanged content can no longer make an old check look current. Unreadable files, symlinks and submodules report `unknown`. The fingerprint format changed, so checks saved by earlier versions need a fresh run.
+- **One lock covers installation, configuration and removal.** A root-level `.vine.lock` outside `.vine/` serializes platform configuration, managed installation and the final state removal, and platform updates read and write `config.json` under that lock. A concurrent `vine add` can no longer lose a configured platform or leave hooks pointing at removed scripts, and uninstall no longer deletes the lock other commands are using.
+- **Failed task creation leaves nothing behind.** `vine task new` validates the free-session handoff before it publishes task metadata. A failure restores the journal and removes the new task directory, so a retry no longer leaves extra planning tasks.
+- **Context reads only what it can show.** Full context reads unfinished task notes inside its display budget and counts the rest from metadata, and free-session recovery reuses the journal record it already read. A 200-task fixture read 8 notes instead of 200.
+- **`vine mem --source` filters a search, not the cache.** A source-filtered search keeps the digests the configured platforms already cached, so startup snippets survive the query.
+- **`--json` output stays parseable.** Migration and version-drift notices go to stderr, so `vine platforms --json` and the other machine-readable commands keep a clean stdout.
+
+To upgrade an existing npm installation, run `npm install -g vine-harness@0.5.1`, then `vine update --dry-run` and `vine update` in each project. Pre-existing user `AGENTS.md` / `CLAUDE.md` files are never overwritten; Vine-installed `AGENTS.md` copies refresh when unedited or report a conflict when customized.
+
 ### What's new in 0.5.0
 
 - **Faster Git-index code fingerprinting & sharper context.** `code_state()` now uses Git index metadata plus working-tree diffs with per-parent boundary caching (order-of-magnitude faster on larger repos) while keeping nested `.vine/` isolation and symlink/submodule safety. Context excerpts keep short distilled conventions in lightweight recovery, match two-letter technical terms (`pi`, `ui`, `db`, `ci`), strip README badge noise, and score relevance from task titles rather than raw JSON keys.
@@ -409,7 +420,8 @@ decision is **hard to reverse**, **surprising without context** and **the result
 All three are required; other decisions stay in the task spec.
 
 Developer identity, session pointers, locks, package pointers and transcript caches are local state.
-Vine adds ignore entries for that state. Choose your repository's policy for sharing formal specs,
+Vine adds ignore entries for that state. The root `.vine.lock` stays in place after uninstall so
+concurrent commands can keep using the same lock. Choose your repository's policy for sharing formal specs,
 tasks and archived notes: commit them or transfer them deliberately if another machine needs them.
 This Vine source repository ignores `.vine/` and generated host copies, so a Git clone alone does
 not carry its local execution records.
@@ -446,7 +458,8 @@ Claude Code and Codex startup hooks, and Pi before-agent recovery, use the same 
 Startup shows core conventions and a short list of unfinished tasks. A free session recovers only
 its own handoff; a bound session sees its goal, blockers, next steps and latest completed item.
 `vine context` shows the wider project overview, recent handoffs and recorded checks. Startup skips
-the Git fingerprint, so saved checks are unverified. Antigravity runs context actively.
+the Git fingerprint, so saved checks are unverified. Explicit verification reads the working files.
+Checks recorded with an older fingerprint algorithm require a fresh run. Antigravity runs context actively.
 
 Reuse fresh host-injected context for the run, refresh after task selection, and run full
 `vine context --json` before verification and again after the checks. The reader lives in
@@ -982,6 +995,17 @@ Vine 本身不调用模型。模型和工具能力来自你已经使用的编程
 适合持续开发、容易中断的任务、多窗口协作，以及希望积累项目规范的个人或团队。只使用一种代理也可以；
 小改动可以保存在自由会话 checkpoint 中，不必为了保存进展创建任务。
 
+### 0.5.1 更新
+
+- **验证与磁盘上的文件一致**。`code_state()` 改为读取 Git 已追踪和未忽略工作文件的字节与权限，不再依赖 Git 索引元数据；`assume-unchanged`、`skip-worktree` 以及“内容未变但已暂存”都不会再让旧验证看起来仍然有效。无法读取的文件、符号链接和子模块返回 `unknown`。指纹格式已变化，旧版本保存的检查需要重新运行。
+- **一把锁覆盖安装、配置与删除**。位于 `.vine/` 之外的根目录 `.vine.lock` 串行化平台配置、托管安装和最终状态删除，平台更新也在同一把锁内读写 `config.json`。并发的 `vine add` 不会再丢失已配置的平台，也不会留下指向已删除脚本的 hook；卸载不会再删掉其他命令正在使用的锁。
+- **创建任务失败不留残留**。`vine task new` 在发布任务元数据之前先校验自由会话交接；失败时恢复日志并删除新建的任务目录，重试不会留下多余的规划任务。
+- **上下文只读能展示的部分**。完整上下文在展示预算内读取未完任务的笔记，其余按元数据计数；自由会话恢复复用已读取的日志记录。200 个任务的样本读取 8 份笔记，而不是 200 份。
+- **`vine mem --source` 只过滤本次搜索**。按来源过滤的搜索保留已配置平台缓存的摘要，启动片段不会因为一次查询而丢失。
+- **`--json` 输出保持可解析**。迁移与版本漂移提示改走 stderr，`vine platforms --json` 等机器可读命令的标准输出保持干净。
+
+已有 npm 安装可运行 `npm install -g vine-harness@0.5.1`，再在各项目内依次运行 `vine update --dry-run` 和 `vine update`。原有用户自建的 `AGENTS.md` / `CLAUDE.md` 不会被覆盖；由 Vine 安装的 `AGENTS.md` 未修改时自动更新，修改过则报冲突保留。
+
 ### 0.5.0 更新
 
 - **更快的 Git 索引代码指纹与更干净的上下文恢复**：`code_state()` 改用 Git 索引元数据加工作区 diff，并按父目录缓存边界校验（大仓库显著提速），同时保持嵌套 `.vine/` 隔离与符号链接/子模块安全降级。轻量恢复保留精简规范中的蒸馏经验，关键词检索支持两字母技术词（`pi`、`ui`、`db`、`ci` 等），README 摘要自动剔除徽章噪点，相关性改用任务标题而非原始 `task.json` 键名。
@@ -1127,7 +1151,8 @@ vine context --json
 自动启动只列核心约束和未完任务索引。自由会话仅恢复自己的交接；绑定任务优先展示目标、阻塞、下一步和最近完成项。
 项目概览、其他交接和验证明细仍可用 `vine context` 查看。自动启动不计算指纹，旧验证均标为未验证。完整 JSON 提供 `code_state` 和
 `checkpoint.target` / `checkpoint.base_revision`；验证前后及准备保存时使用完整读取。
-Git 指纹不覆盖 `.vine/`、忽略文件、依赖和外部服务，指纹一致也不证明命令确实执行。
+完整验证从工作文件计算指纹，覆盖 Git 已追踪和未忽略的文件，排除 `.vine/` 与 `.vine.lock`。
+使用旧指纹算法保存的检查需要重新验证。
 
 各会话保持独立身份和任务绑定，新窗口用自己的身份选择已有任务。普通终端没有宿主身份时，
 为该会话选定稳定 ID，并一致添加前缀：

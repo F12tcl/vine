@@ -281,12 +281,24 @@ class TestProjectMemory(unittest.TestCase):
         for n in range(30):
             self.project.create_task(f"Unfinished {n}", auto_activate=False)
         (self.project.spec_dir / "conventions.md").write_text("CRITICAL_RULE\n" + "long rule\n" * 2000, encoding="utf-8")
-        text = context_data(self.root)["text"]
+        notes_read = []
+        original_open = Path.open
+
+        def count_notes(path, *args, **kwargs):
+            if path.name == "notes.md":
+                notes_read.append(path)
+            return original_open(path, *args, **kwargs)
+
+        with patch.object(Path, "open", count_notes):
+            text = context_data(self.root)["text"]
         self.assertLessEqual(len(text), CONTEXT_BUDGET)
         self.assertIn("BOUND_PRIORITY", text)
         self.assertIn("CRITICAL_RULE", text)
         self.assertIn("parser implemented", text)
-        self.assertRegex(text, r"Omitted \d+ unfinished tasks")
+        shown = text.count("- Unfinished ")
+        self.assertIn(f"Omitted {30 - shown} unfinished tasks", text)
+        self.assertEqual(notes_read.count(self.project.tasks_dir / task["id"] / "notes.md"), 1)
+        self.assertLessEqual(len(notes_read), shown + 2)
         self.assertIn(str(self.project.spec_dir / "conventions.md"), text)
 
     def test_validation_is_historical_after_worktree_changes(self):
@@ -473,7 +485,7 @@ class TestProjectMemory(unittest.TestCase):
         self.assertTrue(self.project.get_config()["mem_inject"])
         self.assertEqual(cache.read_text(encoding="utf-8"), '{"sessions":{}}')
 
-    def test_code_state_git_index_fast_path_tracks_edits_deletes_and_boundaries(self):
+    def test_code_state_tracks_worktree_edits_deletes_and_boundaries(self):
         subprocess.run(["git", "init", "-q", str(self.root)], check=True)
         tracked = self.root / "app.py"
         tracked.write_text("val = 1\n", encoding="utf-8")
@@ -485,6 +497,8 @@ class TestProjectMemory(unittest.TestCase):
         tracked.write_text("val = 2\n", encoding="utf-8")
         dirty = code_state(self.root)
         self.assertNotEqual(dirty, staged)
+        subprocess.run(["git", "-C", str(self.root), "add", "app.py"], check=True)
+        self.assertEqual(code_state(self.root), dirty)
 
         # Restoring exact content returns the identical fingerprint.
         tracked.write_text("val = 1\n", encoding="utf-8")
@@ -492,8 +506,12 @@ class TestProjectMemory(unittest.TestCase):
 
         # Deleting a tracked file in the working tree changes the fingerprint.
         tracked.unlink()
-        self.assertNotEqual(code_state(self.root), staged)
+        deleted = code_state(self.root)
+        self.assertNotEqual(deleted, staged)
+        subprocess.run(["git", "-C", str(self.root), "add", "-u", "app.py"], check=True)
+        self.assertEqual(code_state(self.root), deleted)
         tracked.write_text("val = 1\n", encoding="utf-8")
+        self.assertEqual(code_state(self.root), staged)
 
         # Nested Vine project files are excluded from the parent fingerprint.
         nested = self.root / "subproj"
@@ -508,6 +526,39 @@ class TestProjectMemory(unittest.TestCase):
             check=True,
         )
         self.assertEqual(code_state(self.root), "unknown")
+
+    def test_hidden_index_edits_invalidate_recorded_verification(self):
+        subprocess.run(["git", "init", "-q", str(self.root)], check=True)
+        path = self.root / "app.py"
+        path.write_bytes(b"val = 1\n")
+        git = ["git", "-C", str(self.root)]
+        subprocess.run([*git, "add", "app.py"], check=True)
+        self.project.create_task("Verified worktree")
+        tested = code_state(self.root)
+        save_checkpoint(self.root, self.payload(validation=[
+            {"command": "test", "result": "pass", "code_state": tested},
+        ]))
+
+        for flag in ("assume-unchanged", "skip-worktree"):
+            with self.subTest(flag=flag):
+                subprocess.run([*git, "update-index", f"--{flag}", "app.py"], check=True)
+                self.assertEqual(code_state(self.root), tested)
+                path.write_bytes(b"val = 2\n")
+                data = context_data(self.root)
+                self.assertNotIn(data["code_state"], ("unknown", tested))
+                self.assertIn("HISTORICAL / UNVERIFIED", data["text"])
+                path.write_bytes(b"val = 1\n")
+                subprocess.run([*git, "update-index", f"--no-{flag}", "app.py"], check=True)
+
+        original_open = Path.open
+
+        def deny_read(target, *args, **kwargs):
+            if target == path:
+                raise PermissionError("unreadable worktree file")
+            return original_open(target, *args, **kwargs)
+
+        with patch.object(Path, "open", deny_read):
+            self.assertEqual(code_state(self.root), "unknown")
 
     def test_context_retains_short_distilled_conventions_two_letter_terms_and_clean_readme(self):
         (self.root / "README.md").write_text(

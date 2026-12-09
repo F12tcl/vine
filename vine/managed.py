@@ -27,7 +27,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from vine.assets.hooks.runtime import find_root, local_path, write_text_atomic
+from vine.assets.hooks.runtime import WRITE_LOCK, find_root, local_path, write_text_atomic
 
 HASHES_FILE = ".vine/.template-hashes.json"
 SCHEMA_VERSION = 1
@@ -66,7 +66,8 @@ def project_path(root: Path, relpath: str) -> Path:
     root = root.resolve()
     target = root / relpath
     if (not relpath or "\\" in relpath or ":" in relpath
-            or Path(relpath).is_absolute() or root not in target.parents):
+            or Path(relpath).is_absolute() or root not in target.parents
+            or Path(relpath).parts[0].casefold() == WRITE_LOCK):
         raise RuntimeError(f"Not a project-local installation path: {target}")
     if (root / ".vine").exists():
         return local_path(root, target)

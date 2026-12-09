@@ -12,6 +12,8 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
+WRITE_LOCK = ".vine.lock"
+
 
 def find_root(start: Path | None = None) -> Path | None:
     """The nearest .vine boundary wins, including when it is unsafe to read."""
@@ -43,13 +45,19 @@ _held = threading.local()
 
 
 @contextmanager
-def project_lock(vine_dir: Path, timeout: float = 3):
+def project_lock(vine_dir: Path, timeout: float = 3, *, require_state: bool = True):
     """Short, reentrant process/thread lock; the OS releases it after a crash.
 
-    Never unlink this file: waiters must lock the same inode. Readers never create it.
-    All Vine read-modify-write operations on handoffs and lifecycle use this lock.
+    The lock survives removal of .vine, including on Windows. Never unlink it:
+    waiters must all lock the same file.
     """
-    lock_path = local_path(vine_dir.parent, vine_dir / ".write.lock")
+    root = vine_dir.parent.resolve()
+    state = root / vine_dir.name
+    lock_path = root / WRITE_LOCK
+    if state.resolve() != state:
+        raise RuntimeError(f"Not a project-local record: {state}")
+    if lock_path.resolve() != lock_path:
+        raise RuntimeError(f"Not a project-local lock: {lock_path}")
     guard = _thread_locks.setdefault(lock_path, threading.RLock())
     if not guard.acquire(timeout=timeout):
         raise RuntimeError("Vine records are busy; retry shortly.")
@@ -80,6 +88,8 @@ def project_lock(vine_dir: Path, timeout: float = 3):
                 time.sleep(0.05)
         _held.paths = held | {lock_path}
         try:
+            if require_state and find_root(root) != root:
+                raise RuntimeError("No Vine project found at this directory. Run 'vine init' to initialize it.")
             yield
         finally:
             _held.paths = held

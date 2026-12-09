@@ -15,6 +15,7 @@ from unittest.mock import patch
 
 from vine import __version__, cli
 from vine.core import VineProject
+from vine.hooks import uninstall_hooks
 from vine.managed import hash_text
 from vine.assets import ASSETS_DIR, read_asset, without_frontmatter
 
@@ -483,14 +484,65 @@ class TestVineCLI(unittest.TestCase):
         (self.temp_dir / ".vine" / ".version").write_text("0.0.1\n", encoding="utf-8")
 
         res = self._run_cli(["task", "list"])
-        self.assertIn("last synced with 0.0.1", res.stdout)
-        self.assertIn("vine update", res.stdout)
+        self.assertIn("last synced with 0.0.1", res.stderr)
+        self.assertIn("vine update", res.stderr)
 
         # `update` fixes it instead of nagging about it.
         res = self._run_cli(["update"])
-        self.assertNotIn("last synced with", res.stdout)
+        self.assertNotIn("last synced with", res.stderr)
         version = (self.temp_dir / ".vine" / ".version").read_text(encoding="utf-8").strip()
         self.assertEqual(version, __version__)
+
+    def test_platform_json_preserves_stdout_during_migration_and_version_drift(self):
+        self._run_cli(["init", "--codex", "-u", "diana"])
+        project = VineProject(self.temp_dir)
+        project.update_config({"developer": "legacy"})
+        project.write_version("0.0.1")
+
+        self._run_cli(["update", "--dry-run"])
+        self.assertEqual(project.get_config()["developer"], "legacy")
+        result = self._run_cli(["platforms", "--json"])
+
+        self.assertEqual([row["id"] for row in json.loads(result.stdout)["platforms"]], ["codex"])
+        self.assertIn("Moved per-machine state", result.stderr)
+        self.assertIn("last synced with 0.0.1", result.stderr)
+        self.assertNotIn("developer", project.get_config())
+
+    def test_platform_add_locks_installation_through_config_write(self):
+        project = VineProject.initialize(self.temp_dir)
+        write_config = project.update_config
+
+        def add_during_config_write(updates):
+            concurrent = self._run_cli(["add", "pi"], check=False)
+            self.assertNotEqual(concurrent.returncode, 0)
+            self.assertIn("Vine records are busy", concurrent.stderr)
+            write_config(updates)
+
+        with patch.object(VineProject, "update_config", side_effect=add_during_config_write):
+            with patch.object(cli, "get_current_project", return_value=project):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    cli.cmd_add(argparse.Namespace(platform="codex"))
+        self._run_cli(["add", "pi"])
+        self.assertEqual(project.get_config()["platforms"], ["codex", "pi"])
+        self.assertTrue((self.temp_dir / ".codex/hooks.json").is_file())
+        self.assertTrue((self.temp_dir / ".pi/extensions/vine.js").is_file())
+
+    def test_full_uninstall_holds_the_lock_until_the_state_is_removed(self):
+        self._run_cli(["init", "--claude", "-u", "diana"])
+        rmtree = shutil.rmtree
+
+        def add_during_remove(path):
+            concurrent = self._run_cli(["add", "codex"], check=False)
+            self.assertNotEqual(concurrent.returncode, 0)
+            self.assertIn("Vine records are busy", concurrent.stderr)
+            rmtree(path)
+
+        with patch("vine.hooks.shutil.rmtree", side_effect=add_during_remove):
+            self.assertTrue(uninstall_hooks(self.temp_dir)["state_removed"])
+        self.assertFalse((self.temp_dir / ".vine").exists())
+        self.assertFalse((self.temp_dir / ".codex/hooks.json").exists())
+        self._run_cli(["init", "--codex", "-u", "diana"])
+        self.assertTrue((self.temp_dir / ".vine/hooks/session_start.py").is_file())
 
     def test_archive_requires_a_completed_task(self):
         self._run_cli(["init", "-u", "diana"])

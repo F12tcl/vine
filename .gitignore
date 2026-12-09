@@ -99,6 +99,7 @@ package-lock.json
 /CLAUDE.md
 
 # >>> vine local state (per machine, never commit) >>>
+/.vine.lock
 .vine/.developer
 .vine/.current-task
 .vine/.package-path

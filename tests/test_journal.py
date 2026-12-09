@@ -8,6 +8,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from vine import core
 from vine.assets.hooks import context, records
 from vine.assets.hooks.runtime import revision
 from vine.core import VineProject
@@ -80,6 +81,48 @@ class TestJournal(unittest.TestCase):
         self.save("replacement")
         self.assertIn("Completed: replacement", self.recent())
 
+    def test_task_creation_can_retry_after_a_failed_handoff_migration(self):
+        self.save("free session progress")
+        with self.journal.open("a", encoding="utf-8") as journal:
+            journal.write("\n~~~~markdown\nUnfinished example\n")
+        before = self.journal.read_bytes()
+        for _ in range(2):
+            with self.assertRaisesRegex(ValueError, "close the fence"):
+                self.project.create_task("Retry migration")
+            self.assertEqual(list(self.project.tasks_dir.iterdir()), [])
+            self.assertEqual(self.journal.read_bytes(), before)
+            self.assertIsNone(self.project.get_active_task_id())
+
+        with self.journal.open("a", encoding="utf-8") as journal:
+            journal.write("~~~~\n")
+        task = self.project.create_task("Retry migration")
+        self.assertTrue(task["id"].endswith("-retry-migration"))
+        self.assertEqual(self.project.get_active_task_id(), task["id"])
+        notes = self.project.tasks_dir / task["id"] / "notes.md"
+        self.assertEqual(records.handoff(records.read_record(notes))["completed"], ["free session progress"])
+
+    def test_failed_binding_restores_the_original_journal_and_task(self):
+        self.save("free session progress")
+        previous = self.project.create_task("Previous task", auto_activate=False)
+        self.project.set_active_task_id(previous["id"])
+        original = self.journal.read_bytes().replace(b"\n", b"\r\n")
+        self.journal.write_bytes(original)
+        write = core.write_text_atomic
+
+        def fail_pointer(path, text):
+            if path == self.project.current_task_file:
+                self.assertIn("[task notes]", records.read_record(self.journal))
+                raise OSError("session pointer unavailable")
+            write(path, text)
+
+        with patch.object(core, "write_text_atomic", fail_pointer):
+            with self.assertRaisesRegex(OSError, "session pointer unavailable"):
+                self.project.create_task("Failed binding")
+
+        self.assertEqual(self.journal.read_bytes(), original)
+        self.assertEqual(self.project.get_active_task_id(), previous["id"])
+        self.assertEqual([path.name for path in self.project.tasks_dir.iterdir()], [previous["id"]])
+
     def test_mixed_history_own_priority_and_recency_in_standalone_reader(self):
         self.save("oldest own")
         for key in ("middle", "newer"):
@@ -125,6 +168,21 @@ class TestJournal(unittest.TestCase):
         self.assertLessEqual(reads.call_count, 4)  # One own check and three rendered slots, not every record.
         self.assertIn("Completed: old own", recent)
         self.assertIn("Omitted 1998 other handoffs", recent)
+
+        expected = records.checkpoint_base(self.root)
+        reads = []
+        original_open = Path.open
+
+        def count_journal(path, *args, **kwargs):
+            if path == self.journal:
+                reads.append(path)
+            return original_open(path, *args, **kwargs)
+
+        with patch.object(Path, "open", count_journal):
+            startup = context.context_data(self.root, lightweight=True)
+        self.assertEqual(reads, [self.journal])
+        self.assertEqual(startup["checkpoint"], expected)
+        self.assertIn("Completed: old own", startup["text"])
 
 
 if __name__ == "__main__":

@@ -12,7 +12,7 @@ if __package__:
 else:
     from runtime import active_task_id, local_path, project_lock, read_json, revision, session_id, write_text_atomic
 
-DATA = re.compile(r"^```vine-checkpoint\n(.*?)\n```$", re.S | re.M)
+DATA = re.compile(r"^```vine-checkpoint\r?\n(.*?)\r?\n```\r?$", re.S | re.M)
 
 
 def markdown_lines(text: str):
@@ -270,13 +270,18 @@ def save_checkpoint(root: Path, payload: object) -> dict:
         return {"target": payload["target"], "base_revision": revision(updated), "updated_at": record["updated_at"]}
 
 
-def migrate_free_handoff(root: Path, task_dir: Path, empty_notes: str) -> None:
-    """Called under the lifecycle lock before binding a free conversation to a task."""
+def migrate_free_handoff(root: Path, task_dir: Path, empty_notes: str) -> tuple[Path, str] | None:
+    """Move the handoff under the lifecycle lock and return the prior journal for rollback."""
     identity = session_id()
     if not identity:
         return
     journal = local_path(root, root / ".vine/workspace/journal.md")
-    text = read_record(journal)
+    try:
+        # Rollback during task creation must restore the original newline bytes.
+        with journal.open(encoding="utf-8", newline="") as handle:
+            text = handle.read()
+    except FileNotFoundError:
+        return
     spans = _session_spans(text, identity)
     record = handoff(text[spans[-1]]) if spans else {}
     if not record:
@@ -304,3 +309,4 @@ def migrate_free_handoff(root: Path, task_dir: Path, empty_notes: str) -> None:
     link = notes.relative_to(root / ".vine").as_posix()
     navigation = f"### [{record['updated_at']}] {result} — [task notes](../{link})"
     _write_records(notes, updated, journal, _update_journal(text, identity, navigation, spans))
+    return journal, text

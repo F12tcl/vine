@@ -74,12 +74,6 @@ def requested_platforms(args: argparse.Namespace) -> list[str]:
     return [name for name in PLATFORMS if getattr(args, name, False)]
 
 
-def record_platforms(project: VineProject, names: list[str]) -> None:
-    """Remember which platforms this repo is set up for (union, never shrinks here)."""
-    configured = set(project.get_config().get("platforms", []))
-    project.update_config({"platforms": sorted(configured | set(names))})
-
-
 def print_install(result: dict, dry_run: bool = False) -> None:
     """Report exactly what was (or would be) written, removed, or left alone."""
     created, updated = result.get("created", []), result.get("updated", [])
@@ -162,9 +156,8 @@ def cmd_init(args: argparse.Namespace) -> None:
         project.root_dir,
         requested or None,
         mode=MODE_FORCE if args.force else MODE_SAFE,
+        operation="configure",
     )
-    record_platforms(project, result["platforms"])
-    project.write_version()
 
     print(f"[+] Initialized Vine harness at: {project.vine_dir}")
     print(f"    Developer: {project.get_developer()}")
@@ -184,9 +177,7 @@ def _init_existing(project: VineProject, args: argparse.Namespace, requested: li
             return
 
     if requested:
-        result = install_hooks(project.root_dir, requested)
-        record_platforms(project, result["platforms"])
-        project.write_version()
+        result = install_hooks(project.root_dir, requested, operation="configure")
         print(f"[+] Platform(s) configured: {', '.join(result['platforms'])}")
         print_install(result)
         return
@@ -205,9 +196,7 @@ def _init_existing(project: VineProject, args: argparse.Namespace, requested: li
     except EOFError:
         return
     if choice == "1":
-        result = install_hooks(project.root_dir, None)
-        record_platforms(project, result["platforms"])
-        project.write_version()
+        result = install_hooks(project.root_dir, operation="configure")
         print(f"[+] Platform(s) configured: {', '.join(result['platforms'])}")
         print_install(result)
     elif choice == "2":
@@ -219,9 +208,7 @@ def _init_existing(project: VineProject, args: argparse.Namespace, requested: li
             print("[i] No name given. Nothing changed.")
     elif choice == "3":
         VineProject.initialize(project.root_dir, developer=project.get_developer(), force=True)
-        result = install_hooks(project.root_dir, requested or None, mode=MODE_FORCE)
-        record_platforms(project, result["platforms"])
-        project.write_version()
+        result = install_hooks(project.root_dir, mode=MODE_FORCE, operation="configure")
         print("[+] Re-initialized generated files. Your tasks and specs were kept.")
         print_install(result)
     else:
@@ -231,9 +218,7 @@ def _init_existing(project: VineProject, args: argparse.Namespace, requested: li
 def cmd_add(args: argparse.Namespace) -> None:
     """Add a platform integration to an existing project."""
     project = get_current_project()
-    result = install_hooks(project.root_dir, [args.platform])
-    record_platforms(project, result["platforms"])
-    project.write_version()
+    result = install_hooks(project.root_dir, [args.platform], operation="configure")
     print(f"[+] Platform configured: {', '.join(result['platforms'])}")
     print_install(result)
 
@@ -276,12 +261,10 @@ def cmd_update(args: argparse.Namespace) -> None:
 
     result = install_hooks(
         project.root_dir,
-        project.get_config().get("platforms") or None,
         mode=mode,
         dry_run=args.dry_run,
+        operation="update",
     )
-    if not args.dry_run:
-        project.write_version()
     print_install(result, args.dry_run)
 
 
@@ -704,12 +687,13 @@ def _prepare_project(command: str | None) -> None:
     if not project:
         return
 
-    if project.migrate_layout():
-        print("[Vine] Moved per-machine state out of .vine/config.json (now gitignored).")
+    if {"active_task", "developer"} & project.get_config().keys() and project.migrate_layout():
+        print("[Vine] Moved per-machine state out of .vine/config.json (now gitignored).", file=sys.stderr)
 
     recorded = project.read_version()
     if recorded and recorded != __version__ and command not in ("update", "uninstall", "init"):
-        print(f"[Vine] Project last synced with {recorded}; this CLI is {__version__}. Run 'vine update'.")
+        print(f"[Vine] Project last synced with {recorded}; this CLI is {__version__}. Run 'vine update'.",
+              file=sys.stderr)
 
 
 def cmd_mem(args: argparse.Namespace) -> None:
@@ -763,13 +747,11 @@ def cmd_mem(args: argparse.Namespace) -> None:
             print(f"[i] {stats['remaining']} more waiting; run 'vine mem refresh --full'.")
         return
 
-    # Explicit queries discover all history; only full-transcript parsing is bounded. An explicit
-    # --source is the user naming a host, so it overrides the platform-derived scope.
+    # Keep the cache scoped to project configuration. Search applies its own host filter.
     stats = None
     with contextlib.suppress(Exception):
         stats = refresh(
             project.root_dir,
-            sources=getattr(args, "source", None),
             force=False,
             max_age_seconds=0,
         )
@@ -857,7 +839,8 @@ def main() -> None:
 
     if hasattr(args, "func"):
         try:
-            _prepare_project(getattr(args, "command", None))
+            if not getattr(args, "dry_run", False):
+                _prepare_project(getattr(args, "command", None))
             args.func(args)
         except (OSError, RuntimeError, ValueError) as exc:
             print(f"[!] {exc}", file=sys.stderr)
