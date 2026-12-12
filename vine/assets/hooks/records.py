@@ -8,9 +8,25 @@ from itertools import accumulate
 from pathlib import Path
 
 if __package__:
-    from .runtime import active_task_id, local_path, project_lock, read_json, revision, session_id, write_text_atomic
+    from .runtime import (
+        active_task_id,
+        local_path,
+        project_lock,
+        read_json,
+        revision,
+        session_id,
+        write_text_atomic,
+    )
 else:
-    from runtime import active_task_id, local_path, project_lock, read_json, revision, session_id, write_text_atomic
+    from runtime import (
+        active_task_id,
+        local_path,
+        project_lock,
+        read_json,
+        revision,
+        session_id,
+        write_text_atomic,
+    )
 
 DATA = re.compile(r"^```vine-checkpoint\r?\n(.*?)\r?\n```\r?$", re.S | re.M)
 
@@ -49,14 +65,32 @@ def _checkpoint_span(text: str) -> slice | None:
     return None
 
 
-def handoff(text: str) -> dict:
+def _handoff(text: str, *, strict: bool) -> dict:
     span = _checkpoint_span(text)
     match = DATA.search(text[span]) if span else None
-    try:
-        value = json.loads(match[1]) if match else {}
-    except ValueError:
+    if not match:
         return {}
-    return value if isinstance(value, dict) else {}
+    try:
+        value = json.loads(match[1])
+    except ValueError as exc:
+        if strict:
+            raise ValueError("Saved checkpoint is not valid JSON; repair it before appending.") from exc
+        return {}
+    if not isinstance(value, dict):
+        if strict:
+            raise ValueError("Saved checkpoint is not a JSON object; repair it before appending.")
+        return {}
+    return value
+
+
+def handoff(text: str) -> dict:
+    """The saved handoff, or {} when absent or damaged (read-only recovery)."""
+    return _handoff(text, strict=False)
+
+
+def handoff_strict(text: str) -> dict:
+    """The saved handoff, refusing to treat a damaged block as empty history."""
+    return _handoff(text, strict=True)
 
 
 def checkpoint_target(root: Path) -> Path:
@@ -234,40 +268,124 @@ def _write_records(first: Path, first_text: str, second: Path, second_text: str)
         raise
 
 
+def _commit_checkpoint(root: Path, target: Path, original: str, identity: str, payload: dict) -> dict:
+    """Validate and atomically persist a checkpoint while the caller holds project_lock."""
+    journal = local_path(root, root / ".vine/workspace/journal.md")
+    if not payload["next"] and (target != journal or payload["blockers"]):
+        raise ValueError("Record a next action for a bound task or an unresolved blocker.")
+    record = {"updated_at": datetime.now(timezone.utc).isoformat(), "session": identity,
+              **{k: payload[k] for k in ("completed", "validation", "blockers", "next")}}
+    journal_text = original if target == journal else read_record(journal)
+    spans = _session_spans(journal_text, identity)
+    previous_text = original[spans[-1]] if (target == journal and spans) else ("" if target == journal else original)
+    previous = handoff(previous_text)
+    if "reflection" in payload or "reflection" in previous:
+        record["reflection"] = _merge_reflection(previous.get("reflection", {}), payload.get("reflection", {}))
+        _validate({**payload, "reflection": record["reflection"]})
+    if target == journal:
+        updated = _update_journal(original, identity, _block(record), spans)
+        write_text_atomic(target, updated)
+    else:
+        updated = _notes(original, record)
+        result = " ".join((record["completed"] or record["blockers"])[0].split())[:300]
+        link = target.relative_to(journal.parent.parent).as_posix()
+        navigation = f"### [{record['updated_at']}] {result} — [task notes](../{link})"
+        _write_records(target, updated, journal, _update_journal(journal_text, identity, navigation, spans))
+    return {"target": payload["target"], "base_revision": revision(updated), "updated_at": record["updated_at"]}
+
+
 def save_checkpoint(root: Path, payload: object) -> dict:
     payload = _validate(payload)
     identity = session_id()
     if not identity:
         raise ValueError("Checkpoint needs a session identity; use vine --session <stable-id> checkpoint.")
-    record = {"updated_at": datetime.now(timezone.utc).isoformat(), "session": identity,
-              **{k: payload[k] for k in ("completed", "validation", "blockers", "next")}}
     with project_lock(root / ".vine"):
         target = checkpoint_target(root)
         original = read_record(target)
         if payload["target"] != target.relative_to(root).as_posix() or payload["base_revision"] != revision(original):
             raise RuntimeError("Checkpoint conflict: record or binding changed. Read vine context and full records, merge, then retry.")
+        return _commit_checkpoint(root, target, original, identity, payload)
+
+
+def _prev_list(previous: dict, key: str) -> list:
+    value = previous.get(key)
+    return list(value) if isinstance(value, list) else []
+
+
+def _merge_checkpoint_fields(
+    previous: dict,
+    *,
+    completed: list[str] | None,
+    validation: list[dict] | None,
+    blockers: list[str] | None,
+    clear_blockers: bool,
+    next_steps: list[str] | None,
+    clear_next: bool,
+) -> dict:
+    merged_completed = _prev_list(previous, "completed")
+    for item in completed or ():
+        if item not in merged_completed:
+            merged_completed.append(item)
+    return {
+        "completed": merged_completed,
+        "validation": [*_prev_list(previous, "validation"), *(validation or ())],
+        "blockers": [] if clear_blockers else (list(blockers) if blockers is not None else _prev_list(previous, "blockers")),
+        "next": [] if clear_next else (list(next_steps) if next_steps is not None else _prev_list(previous, "next")),
+    }
+
+
+def append_checkpoint(
+    root: Path,
+    *,
+    completed: list[str] | None = None,
+    validation: list[dict] | None = None,
+    blockers: list[str] | None = None,
+    clear_blockers: bool = False,
+    next_steps: list[str] | None = None,
+    clear_next: bool = False,
+    reflection: dict | None = None,
+    expected_target: str | None = None,
+    base_revision: str | None = None,
+) -> dict:
+    """Merge incremental updates with the latest locked handoff without clobbering prior state."""
+    identity = session_id()
+    if not identity:
+        raise ValueError("Checkpoint needs a session identity; use vine --session <stable-id> checkpoint.")
+    if clear_blockers and blockers:
+        raise ValueError("Use either --clear-blockers or --blocker, not both.")
+    if clear_next and next_steps:
+        raise ValueError("Use either --clear-next or --next, not both.")
+    with project_lock(root / ".vine"):
+        target = checkpoint_target(root)
+        target_rel = target.relative_to(root).as_posix()
+        original = read_record(target)
+        current_rev = revision(original)
+        if (expected_target is not None and expected_target != target_rel) or (
+            base_revision is not None and base_revision != current_rev
+        ):
+            raise RuntimeError("Checkpoint conflict: record or binding changed. Read vine context and full records, merge, then retry.")
         journal = local_path(root, root / ".vine/workspace/journal.md")
-        if not payload["next"] and (target != journal or payload["blockers"]):
-            raise ValueError("Record a next action for a bound task or an unresolved blocker.")
-        journal_text = original if target == journal else read_record(journal)
-        spans = _session_spans(journal_text, identity)
-        previous_text = original
-        if target == journal:
-            previous_text = original[spans[-1]] if spans else ""
-        previous = handoff(previous_text)
-        if "reflection" in payload or "reflection" in previous:
-            record["reflection"] = _merge_reflection(previous.get("reflection", {}), payload.get("reflection", {}))
-            _validate({**payload, "reflection": record["reflection"]})
-        if target == journal:
-            updated = _update_journal(original, identity, _block(record), spans)
-            write_text_atomic(target, updated)
-        else:
-            updated = _notes(original, record)
-            result = " ".join((record["completed"] or record["blockers"])[0].split())[:300]
-            link = target.relative_to(journal.parent.parent).as_posix()
-            navigation = f"### [{record['updated_at']}] {result} — [task notes](../{link})"
-            _write_records(target, updated, journal, _update_journal(journal_text, identity, navigation, spans))
-        return {"target": payload["target"], "base_revision": revision(updated), "updated_at": record["updated_at"]}
+        previous_text = (
+            (original[spans[-1]] if (spans := _session_spans(original, identity)) else "")
+            if target == journal
+            else original
+        )
+        payload: dict = {
+            "target": target_rel,
+            "base_revision": current_rev,
+            **_merge_checkpoint_fields(
+                handoff_strict(previous_text),
+                completed=completed,
+                validation=validation,
+                blockers=blockers,
+                clear_blockers=clear_blockers,
+                next_steps=next_steps,
+                clear_next=clear_next,
+            ),
+        }
+        if reflection is not None:
+            payload["reflection"] = reflection
+        return _commit_checkpoint(root, target, original, identity, _validate(payload))
 
 
 def migrate_free_handoff(root: Path, task_dir: Path, empty_notes: str) -> tuple[Path, str] | None:
@@ -300,7 +418,9 @@ def migrate_free_handoff(root: Path, task_dir: Path, empty_notes: str) -> tuple[
     else:
         # Handwritten legacy progress stays first. Store only merged reflection in
         # the formal region until someone explicitly checkpoints the task itself.
-        updated = original + ("\n" + _block(current) if current else "")
+        # Never add a second region beside one that is already there but unreadable.
+        has_block = _checkpoint_span(original) is not None
+        updated = original + ("\n" + _block(current) if current and not has_block else "")
     if not promote:
         # Imported evidence does not supersede the task's blockers or validation.
         evidence = {k: v for k, v in record.items() if k != "reflection"}

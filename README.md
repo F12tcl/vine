@@ -68,6 +68,17 @@ Vine is useful for long-running changes, interrupted work, projects with several
 and teams that want readable task history and engineering rules. It also works with a single host.
 Small changes can use a free-session checkpoint without creating a task.
 
+### What's new in 0.6.0
+
+- **Recovery is cheaper and cache-aware.** The Pi extension reuses a project fingerprint instead of re-injecting identical context, `vine context --lightweight` returns the short record without hashing the working tree, and a handoff can be written with `vine checkpoint --file -` (stdin) or lock-merged incremental flags (`--completed`/`--validation`/`--blocker`/`--next`), so no temp file or full rewrite is needed.
+- **Corrupt state is reported, not overwritten.** An unreadable `.vine/.template-hashes.json`, `config.json` or saved checkpoint block stops uninstall, install/update, `vine add` and incremental checkpoint appends while leaving your files intact; `vine update -f` rebuilds ownership from the templates when you choose to start over.
+- **Distilled rules survive interruption.** Provenance receipts moved to `.vine/spec/.rule-receipts.json`, are written before the rule text, and are trusted only once their effect is present. A crash between the two writes is reconciled by the next distill instead of dropping the rule or failing on a vanished old text.
+- **Portable hooks for shared repos.** `--portable` emits PATH python and a Codex resolver that locates `.vine/hooks` from any subdirectory, and update/uninstall still recognize and remove Vine's own entries without touching look-alike user commands.
+- **Transcript search reads less.** ASCII prefiltering, bounded foreign-file probes, concrete line hits, a written negative cache for rejected foreign transcripts, eviction of caches reattributed to another project, and compaction summaries that stay searchable even when canonical messages are deduplicated.
+- **Smaller rules, sharper review.** `AGENTS.md` and the skills are about 26% shorter and now state clean-code and lean-test policies explicitly; task resolution prefers the active task and bounds generated slugs to 64 characters.
+
+To upgrade an existing npm installation, run `npm install -g vine-harness@0.6.0`, then `vine update --dry-run` and `vine update` in each project. Pre-existing user `AGENTS.md` / `CLAUDE.md` files are never overwritten; Vine-installed `AGENTS.md` copies refresh when unedited or report a conflict when customized.
+
 ### What's new in 0.5.1
 
 - **Verification matches the files on disk.** `code_state()` hashes the bytes and modes of Git-tracked and nonignored working files instead of trusting Git index metadata, so `assume-unchanged`, `skip-worktree` and staging unchanged content can no longer make an old check look current. Unreadable files, symlinks and submodules report `unknown`. The fingerprint format changed, so checks saved by earlier versions need a fresh run.
@@ -831,8 +842,12 @@ project; `mem search --all` explicitly searches across projects, and `--source` 
 Ordinary startup, Python/Pi recovery and normal CLI commands never refresh transcript indexes.
 Explicit history queries perform discovery and may update the local cache. Parsing is bounded;
 `mem list` reports deferred indexing, and `mem refresh --full` processes the remaining history.
-With `mem_inject: true`, context can include existing cached snippets without refreshing them.
-Missing caches or inaccessible chat directories do not block formal context recovery.
+A search records unchanged foreign transcripts in `.vine/.mem/ignored.json` so they are not
+re-read on every query, and a refresh drops a cached transcript that was rewritten for another
+project. Compaction summaries stay searchable even when a transcript also carries canonical
+messages. With `mem_inject: true`, context can include existing cached snippets without
+refreshing them. Missing caches or inaccessible chat directories do not block formal context
+recovery, but an internal indexing failure is reported instead of looking like an empty history.
 
 ## Upgrades and removal
 
@@ -879,7 +894,12 @@ vine uninstall -y --keep-state
 
 Omitting `--keep-state` removes `.vine/` and its records, unless edited managed files inside require
 the directory to be retained. The command reports what it removes and keeps, and retains edited
-managed templates. Project uninstallation is separate from removing the global CLI package with
+managed templates. If `.vine/.template-hashes.json` exists but cannot be read, uninstall stops and
+asks you to repair it: without that record Vine cannot tell its own files from yours. `vine update -f`
+rewrites that record from the templates, which is the way back from a damaged one. Configuration
+changes have the same rule — a damaged `.vine/config.json` must be repaired before `vine add`,
+`vine update` or `init --force` writes to it, so recorded choices are never silently reset.
+Project uninstallation is separate from removing the global CLI package with
 `npm uninstall -g vine-harness`.
 
 ## Troubleshooting
@@ -994,6 +1014,17 @@ Vine 本身不调用模型。模型和工具能力来自你已经使用的编程
 
 适合持续开发、容易中断的任务、多窗口协作，以及希望积累项目规范的个人或团队。只使用一种代理也可以；
 小改动可以保存在自由会话 checkpoint 中，不必为了保存进展创建任务。
+
+### 0.6.0 更新
+
+- **恢复更省、更懂缓存**：Pi 扩展复用项目指纹，上下文未变时不重复注入；`vine context --lightweight` 返回精简记录且不计算工作区指纹；交接可用 `vine checkpoint --file -`（标准输入）或带锁合并的增量参数（`--completed`/`--validation`/`--blocker`/`--next`），不再需要临时文件或整篇重写。
+- **损坏状态会报错，而不是被覆盖**：无法读取的 `.vine/.template-hashes.json`、`config.json` 或已保存的 checkpoint 区块会让卸载、安装/更新、`vine add` 和增量追加停下，并原样保留你的文件；确实要重来时可用 `vine update -f` 按模板重建归属记录。
+- **蒸馏规则可从中断中恢复**：来源回执移到 `.vine/spec/.rule-receipts.json`，先写回执再写规则文本，且只有在效果确实存在时才信任回执。两次写入之间崩溃时，下一次蒸馏会完成对账，而不是丢掉规则或报“旧文本已消失”。
+- **共享仓库可用便携 hook**：`--portable` 生成走 PATH 的 python 和可在任意子目录定位 `.vine/hooks` 的 Codex 解析器；更新/卸载仍能识别并移除 Vine 自己的条目，也不会误删形似的用户命令。
+- **转录搜索读得更少**：ASCII 预过滤、限定跨项目文件的探测次数、输出具体行命中、把被拒绝的外来转录写入负缓存、驱逐被重新归属到其他项目的缓存，并让压缩摘要即使与规范消息去重后仍可被搜到。
+- **规则更短，审查更准**：`AGENTS.md` 与技能文档约缩短 26%，并明确写入简洁代码与精简测试规则；任务解析优先当前活动任务，生成的 slug 上限为 64 字符。
+
+已有 npm 安装可运行 `npm install -g vine-harness@0.6.0`，再在各项目内依次运行 `vine update --dry-run` 和 `vine update`。原有用户自建的 `AGENTS.md` / `CLAUDE.md` 不会被覆盖；由 Vine 安装的 `AGENTS.md` 未修改时自动更新，修改过则报冲突保留。
 
 ### 0.5.1 更新
 

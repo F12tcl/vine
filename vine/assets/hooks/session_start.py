@@ -19,9 +19,10 @@ else:
 
 def main() -> None:
     for stream in (sys.stdin, sys.stdout, sys.stderr):
-        if hasattr(stream, "reconfigure"):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
             with contextlib.suppress(OSError, ValueError):
-                stream.reconfigure(encoding="utf-8")
+                reconfigure(encoding="utf-8")
     identity = bind_session(hook_input())
     env_file = os.environ.get("CLAUDE_ENV_FILE")
     if identity and env_file:

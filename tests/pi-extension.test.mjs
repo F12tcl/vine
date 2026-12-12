@@ -533,3 +533,59 @@ test('/vine status runs CLI asynchronously and symlinked .vine is ignored', asyn
     }
   });
 });
+
+test('before_agent_start caches unchanged context, refreshes on change/compaction, and respects ctx.cwd', async (t) => {
+  const root = tempProject(t);
+  const counterFile = path.join(root, '.vine', 'calls.txt');
+  fs.writeFileSync(
+    path.join(root, '.vine', 'hooks', 'context.py'),
+    `import pathlib\np = pathlib.Path(${JSON.stringify(counterFile)})\nn = int(p.read_text()) + 1 if p.exists() else 1\np.write_text(str(n))\nprint(f"CALL_{n}")\n`,
+  );
+  const { handlers } = loadExtension();
+  const ctx = { cwd: root, sessionManager: { getSessionId: () => 'cache-session' } };
+
+  // Calling from outside root still resolves via ctx.cwd, and identical turns hit cache without spawning Python.
+  const first = await handlers.get('before_agent_start')({ systemPrompt: 'BASE' }, ctx);
+  const second = await handlers.get('before_agent_start')({ systemPrompt: 'BASE' }, ctx);
+  assert.match(first.systemPrompt, /CALL_1/);
+  assert.equal(second.systemPrompt, first.systemPrompt);
+  assert.equal(fs.readFileSync(counterFile, 'utf8'), '1');
+
+  // Mutating a watched record invalidates the fingerprint and refreshes context.
+  fs.writeFileSync(path.join(root, '.vine', 'config.json'), JSON.stringify({ ponytail_mode: 'ultra' }));
+  const third = await handlers.get('before_agent_start')({ systemPrompt: 'BASE' }, ctx);
+  assert.match(third.systemPrompt, /CALL_2/);
+  assert.equal(fs.readFileSync(counterFile, 'utf8'), '2');
+
+  // Compaction explicitly clears the cache so the next turn recovers fresh state.
+  await handlers.get('session_compact')({}, ctx);
+  const fourth = await handlers.get('before_agent_start')({ systemPrompt: 'BASE' }, ctx);
+  assert.match(fourth.systemPrompt, /CALL_3/);
+  assert.equal(fs.readFileSync(counterFile, 'utf8'), '3');
+
+  // Updating another task's task.json invalidates the fingerprint without touching .vine/tasks dir mtime.
+  const otherTaskDir = path.join(root, '.vine', 'tasks', 'other-task');
+  fs.mkdirSync(otherTaskDir, { recursive: true });
+  fs.writeFileSync(path.join(otherTaskDir, 'task.json'), JSON.stringify({ id: 'other-task', title: 'B', status: 'planning' }));
+  await handlers.get('before_agent_start')({ systemPrompt: 'BASE' }, ctx);
+  const callsAfterCreate = fs.readFileSync(counterFile, 'utf8');
+  fs.writeFileSync(path.join(otherTaskDir, 'task.json'), JSON.stringify({ id: 'other-task', title: 'B', status: 'active' }));
+  await handlers.get('before_agent_start')({ systemPrompt: 'BASE' }, ctx);
+  assert.equal(Number(fs.readFileSync(counterFile, 'utf8')), Number(callsAfterCreate) + 1);
+});
+
+test('/vine forwards root CLI subcommands including quoted arguments', async (t) => {
+  if (!pythonInterpreter()) return t.skip('no python interpreter to run the CLI with');
+  const root = tempProject(t, { config: { platforms: ['pi'] } });
+  const { commands, notices } = loadExtension();
+  const ctx = { cwd: root, ui: { notify: (text) => notices.push(text) } };
+  await commands.get('vine').handler('platforms --json', ctx);
+  assert.equal(notices.length, 1);
+  const parsed = JSON.parse(notices[0]);
+  assert.equal(parsed.platforms[0].id, 'pi');
+
+  await commands.get('vine').handler('context --lightweight --query "foo bar" --json', ctx);
+  assert.equal(notices.length, 2);
+  const ctxOut = JSON.parse(notices[1]);
+  assert.equal(ctxOut.code_state, 'unknown');
+});

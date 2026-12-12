@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "vine-harness"
-version = "0.5.1"
+version = "0.6.0"
 description = "Lightweight AI Agent Harness fusing Trellis lifecycle & hooks, Ponytail pragmatism, and grill-with-docs Socratic brainstorming"
 readme = "README.md"
 requires-python = ">=3.9"

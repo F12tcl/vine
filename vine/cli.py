@@ -10,9 +10,9 @@ import sys
 from pathlib import Path
 
 from vine import __version__
-from vine.assets.hooks.runtime import project_lock, session_id
 from vine.assets.hooks.context import context_data
-from vine.assets.hooks.records import save_checkpoint
+from vine.assets.hooks.records import append_checkpoint, save_checkpoint
+from vine.assets.hooks.runtime import project_lock, session_id
 from vine.core import VineProject
 from vine.distill import distill_task_experience
 from vine.hooks import (
@@ -43,7 +43,7 @@ if sys.platform.startswith("win"):
     for _stream in (sys.stdin, sys.stdout, sys.stderr):
         _reconfigure = getattr(_stream, "reconfigure", None)
         if _reconfigure:
-            with contextlib.suppress(Exception):
+            with contextlib.suppress(OSError, ValueError):
                 _reconfigure(encoding="utf-8", errors="replace")
 
 
@@ -152,11 +152,13 @@ def cmd_init(args: argparse.Namespace) -> None:
         developer=args.user or default_developer(),
         force=args.force,
     )
+    portable = True if getattr(args, "portable", False) else None
     result = install_hooks(
         project.root_dir,
         requested or None,
         mode=MODE_FORCE if args.force else MODE_SAFE,
         operation="configure",
+        portable=portable,
     )
 
     print(f"[+] Initialized Vine harness at: {project.vine_dir}")
@@ -177,7 +179,8 @@ def _init_existing(project: VineProject, args: argparse.Namespace, requested: li
             return
 
     if requested:
-        result = install_hooks(project.root_dir, requested, operation="configure")
+        portable = True if getattr(args, "portable", False) else None
+        result = install_hooks(project.root_dir, requested, operation="configure", portable=portable)
         print(f"[+] Platform(s) configured: {', '.join(result['platforms'])}")
         print_install(result)
         return
@@ -259,11 +262,13 @@ def cmd_update(args: argparse.Namespace) -> None:
     transition = f"{recorded} -> {__version__}" if recorded != __version__ else f"v{__version__}"
     print(f"[Vine] Syncing {transition}{' (dry run)' if args.dry_run else ''}")
 
+    portable = True if getattr(args, "portable", False) else None
     result = install_hooks(
         project.root_dir,
         mode=mode,
         dry_run=args.dry_run,
         operation="update",
+        portable=portable,
     )
     print_install(result, args.dry_run)
 
@@ -334,7 +339,13 @@ def cmd_task_start(args: argparse.Namespace) -> None:
     project = get_current_project()
     task = project.start_task(args.id)
     if not task:
-        print(f"[!] Task '{args.id}' not found.", file=sys.stderr)
+        matches = project.matching_tasks(args.id, include_archived=False)
+        if len(matches) > 1:
+            print(f"[!] Task '{args.id}' is ambiguous; matching active tasks:", file=sys.stderr)
+            for match in sorted(matches):
+                print(f"    - {match.name}", file=sys.stderr)
+        else:
+            print(f"[!] Task '{args.id}' not found.", file=sys.stderr)
         sys.exit(1)
     print(f"[+] Switched active task to: {task['title']} ({task['id']})")
     print("    Status: active")
@@ -418,9 +429,11 @@ def _finish_task(args: argparse.Namespace, project: VineProject) -> None:
             print(f"[=] Nothing new to distill: {distill_res['skipped_duplicates']} item(s) already in conventions.md.")
 
     # Only finish after distillation succeeds; completion rolls back a failed archive.
-    task = project.complete_task(task["_dir"], archive=True)
-    print(f"[+] Task completed: {task['title']} ({task['id']})")
-    print(f"[+] Task archived to: {Path(task['_dir']).relative_to(project.root_dir).as_posix()}")
+    completed = project.complete_task(task["_dir"], archive=True)
+    if not completed:
+        raise RuntimeError(f"Could not complete task '{task['id']}'.")
+    print(f"[+] Task completed: {completed['title']} ({completed['id']})")
+    print(f"[+] Task archived to: {Path(completed['_dir']).relative_to(project.root_dir).as_posix()}")
 
 
 def cmd_task_archive(args: argparse.Namespace) -> None:
@@ -501,16 +514,60 @@ def cmd_review(args: argparse.Namespace) -> None:
 
 
 def cmd_context(args: argparse.Namespace) -> None:
-    data = context_data(get_current_project().root_dir, query=args.query)
+    data = context_data(
+        get_current_project().root_dir,
+        lightweight=getattr(args, "lightweight", False),
+        query=args.query,
+    )
     print(json.dumps(data, ensure_ascii=False) if args.json else data["text"])
 
 
 def cmd_checkpoint(args: argparse.Namespace) -> None:
-    path = Path(args.file)
-    if path.stat().st_size > 262144:
-        raise ValueError("Checkpoint input exceeds 256 KiB; summarize before saving.")
-    payload = json.loads(path.read_text(encoding="utf-8-sig"))
-    result = save_checkpoint(get_current_project().root_dir, payload)
+    inline_used = any((
+        args.completed,
+        args.validation,
+        args.blocker,
+        args.clear_blockers,
+        args.next,
+        args.clear_next,
+        args.target,
+        args.base_revision,
+    ))
+    if args.file and inline_used:
+        raise ValueError("Use either --file or incremental checkpoint flags, not both.")
+    if not args.file and not inline_used:
+        raise ValueError("Provide --file <path|-> or incremental flags (--completed/--next/--blocker/--validation).")
+    root = get_current_project().root_dir
+    if args.file:
+        if args.file == "-":
+            raw = sys.stdin.read(262145)
+            if len(raw.encode("utf-8")) > 262144:
+                raise ValueError("Checkpoint input exceeds 256 KiB; summarize before saving.")
+            payload = json.loads(raw.lstrip("\ufeff"))
+        else:
+            path = Path(args.file)
+            if path.stat().st_size > 262144:
+                raise ValueError("Checkpoint input exceeds 256 KiB; summarize before saving.")
+            payload = json.loads(path.read_text(encoding="utf-8-sig"))
+        result = save_checkpoint(root, payload)
+    else:
+        checks = []
+        for raw_check in args.validation or []:
+            parsed = json.loads(raw_check)
+            if not isinstance(parsed, dict):
+                raise ValueError("--validation expects a JSON object with command, result and code_state.")
+            checks.append(parsed)
+        result = append_checkpoint(
+            root,
+            completed=args.completed,
+            validation=checks or None,
+            blockers=args.blocker,
+            clear_blockers=args.clear_blockers,
+            next_steps=args.next,
+            clear_next=args.clear_next,
+            expected_target=args.target,
+            base_revision=args.base_revision,
+        )
     print(json.dumps(result, ensure_ascii=False))
 
 
@@ -527,10 +584,19 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_context = subparsers.add_parser("context", help="Read project context without changing any state")
     p_context.add_argument("--json", action="store_true", help="Include checkpoint base and code state as JSON")
+    p_context.add_argument("--lightweight", action="store_true", help="Skip code_state hashing and project overview")
     p_context.add_argument("--query", default="", help="Prioritize convention keywords, topics or paths")
     p_context.set_defaults(func=cmd_context)
     p_checkpoint = subparsers.add_parser("checkpoint", help="Save an agent-written handoff with conflict checking")
-    p_checkpoint.add_argument("--file", required=True, help="UTF-8 JSON handoff with target and base_revision from context")
+    p_checkpoint.add_argument("--file", help="UTF-8 JSON handoff path, or '-' to read from stdin")
+    p_checkpoint.add_argument("--completed", action="append", help="Append a completed item to the latest handoff")
+    p_checkpoint.add_argument("--validation", action="append", help="Append a JSON validation entry {command,result,code_state}")
+    p_checkpoint.add_argument("--blocker", action="append", help="Set current blocker(s) (repeatable)")
+    p_checkpoint.add_argument("--clear-blockers", action="store_true", help="Clear existing blockers")
+    p_checkpoint.add_argument("--next", action="append", help="Set current next step(s) (repeatable)")
+    p_checkpoint.add_argument("--clear-next", action="store_true", help="Clear next steps (finished free session without blockers only)")
+    p_checkpoint.add_argument("--target", help="Optional expected target path for conflict checking")
+    p_checkpoint.add_argument("--base-revision", help="Optional expected base_revision for conflict checking")
     p_checkpoint.set_defaults(func=cmd_checkpoint)
 
     # init
@@ -541,6 +607,7 @@ def build_parser() -> argparse.ArgumentParser:
     for name, spec in PLATFORMS.items():
         p_init.add_argument(f"--{name}", action="store_true", help=f"Include {spec.display}")
     p_init.add_argument("--all", action="store_true", help="Include every supported platform")
+    p_init.add_argument("--portable", action="store_true", help="Use PATH python and repo-relative hook paths for shared repos")
     p_init.set_defaults(func=cmd_init)
 
     # add
@@ -563,6 +630,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_update.add_argument("-f", "--force", action="store_true", help="Overwrite edited files too")
     p_update.add_argument("-s", "--skip-all", action="store_true", help="Only create missing files")
     p_update.add_argument("-n", "--create-new", action="store_true", help="Write .new beside conflicts")
+    p_update.add_argument("--portable", action="store_true", help="Use PATH python and repo-relative hook paths for shared repos")
     p_update.set_defaults(func=cmd_update)
 
     # uninstall
@@ -748,8 +816,10 @@ def cmd_mem(args: argparse.Namespace) -> None:
         return
 
     # Keep the cache scoped to project configuration. Search applies its own host filter.
+    # Expected I/O/format failures degrade to "cache may be incomplete". Anything
+    # else is an internal contract violation and must not look like an empty history.
     stats = None
-    with contextlib.suppress(Exception):
+    with contextlib.suppress(OSError, ValueError, RuntimeError):
         stats = refresh(
             project.root_dir,
             force=False,

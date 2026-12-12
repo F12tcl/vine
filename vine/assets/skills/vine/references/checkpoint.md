@@ -1,88 +1,54 @@
 # Verify and save a cumulative handoff
 
-Read before verification and before saving progress. Save after meaningful stages, significant
-checks/blockers, before task switches, compaction or handoff, and before ending a substantive
-reply. Free sessions need checkpoints too; only saved work survives sudden closure.
-
-At a meaningful checkpoint, reflect when the work includes a user correction, a verified fix or a
-settled reusable decision. Record actual evidence and applicability. A quiet stage needs no lesson.
+Save after meaningful stages, significant checks/blockers, before task switches/compaction/handoff, and before ending a substantive reply (including free sessions).
 
 ## Tie verification to the code tested
 
-Run full `vine context --json` before checks and again afterward. Record the initial `code_state`
-only if unchanged; otherwise recheck or label the old results historical. Lightweight injected
-context is insufficient. Fingerprints cover tracked and nonignored files except `.vine/`, not
-ignored files, dependencies or external services. `unknown` is valid when Git cannot fingerprint.
-A matching fingerprint does not prove a command ran or adequately covered the change.
+Run full `vine context --json` before and after running checks. Record the captured `code_state` only if unchanged across the run; otherwise rerun or label old results historical. Lightweight context leaves `code_state: unknown`. Fingerprints cover Git-tracked and nonignored project files excluding `.vine/` (not ignored files, dependencies or external services).
 
 ## Save without losing another writer's work
 
-1. Run `vine context --json` and read the full record at `checkpoint.target`. For a task, merge
-   the task's current handoff regardless of author. For the shared journal, merge only the
-   handoff whose `session` matches the current context; if none exists, start with no prior work.
-   `checkpoint.base_revision` covers the **whole target file** in both cases.
-2. Preserve completed work, checks (with their original fingerprints), current blockers and
-   unfinished next steps. Write UTF-8 JSON, normally under `.vine/`. This example records work
-   before verification; replace its values with your own:
+### Option A: Incremental CLI flags (preferred for routine progress, no temp files)
 
-   ```json
-   {
-     "target": "<context.checkpoint.target>",
-     "base_revision": "<context.checkpoint.base_revision>",
-     "completed": ["Updated the retry limit"],
-     "validation": [],
-     "blockers": [],
-     "next": ["Run the retry regression test"]
-   }
-   ```
+```bash
+vine checkpoint \
+  --completed "Updated the retry limit" \
+  --validation '{"command":"npm test","result":"25 passed","code_state":"sha256:..."}' \
+  --next "Run review"
+```
 
-   Record completed work or a concrete blocker. For each check, include `command`, `result` and
-   the `code_state` tested; `validation: []` means none ran. `next` is required: only a finished
-   free session with no blockers may use `[]`.
+The CLI merges under the project OS lock, preserving prior `completed`, `validation` and `reflection` entries. Use `--blocker "..."` / `--clear-blockers` to update current blockers, `--clear-next` only for a finished free session with no blockers, and optionally `--target` + `--base-revision` for strict conflict checking.
 
-3. Run `vine checkpoint --file <json>`. On conflict, confirm the intended target and repeat the
-   read and merge before retrying; never refresh just the token. The CLI stamps the session and time.
+### Option B: Full JSON payload via stdin (`--file -`) or file (`--file <path>`)
+
+Use this when adding/updating `reflection` or replacing the full handoff:
+
+1. Run `vine context --json` (or `--lightweight --json` when no checks ran) and read the full record at `checkpoint.target`.
+2. Merge the task's current handoff (or, in `journal.md`, only the handoff matching your `session`). `base_revision` covers the whole target file.
+3. Pipe UTF-8 JSON to `vine checkpoint --file -` (avoids leaving temp files in `.vine/`):
+
+```json
+{
+  "target": "<context.checkpoint.target>",
+  "base_revision": "<context.checkpoint.base_revision>",
+  "completed": ["Updated the retry limit"],
+  "validation": [],
+  "blockers": [],
+  "next": ["Run the retry regression test"]
+}
+```
+
+Record completed work or a concrete blocker. `next: []` is allowed only for a finished free session with no blockers. On conflict, confirm the target, reread and merge—never just swap `base_revision`.
 
 ## Capture optional reflection
 
-Add `reflection` only when there is experience worth preserving. Both of its arrays are optional,
-and older checkpoints without `reflection` remain valid.
+Include `reflection` only for a user correction, verified fix, or settled reusable decision (skip quiet stages). Both arrays are optional and upsert by `id` (omitting or sending `[]` preserves saved entries; retire a candidate by upserting `status: "rejected"`):
 
-Each candidate has:
+- `candidates[]`: `id` (`[a-z0-9][a-z0-9-]{0,63}`), `trigger` (`correction` | `verified_fix` | `decision`), `lesson`, `applies_when`, optional `exceptions`, `evidence` (string array; required non-empty when `status: "validated"`), `status` (`candidate` | `validated` | `rejected`).
+- `feedback[]`: `id` (slug), `rule` (exact current/historical rule text actually used), `outcome` (`helpful` | `ineffective` | `outdated`), `evidence` (non-empty string array).
 
-- `id`: a lowercase slug of at most 64 letters, digits and hyphens, starting with a letter or digit.
-- `trigger`: `correction`, `verified_fix` or `decision`.
-- `lesson`, `applies_when` and, optionally, `exceptions`: the reusable experience, its applicability
-  and any limits.
-- `evidence`: an array of nonempty strings. It may be empty while status is `candidate`, but
-  `validated` requires at least one evidence item.
-- `status`: `candidate`, `validated` or `rejected`.
+The working agent judges truth, reuse and semantic duplicates; the CLI checks schema and references only.
 
-Each feedback entry has:
+## Migration & journal behavior
 
-- `id`: a stable unique identifier with the same slug format as candidate IDs.
-- `rule`: the exact current or historical rule text that was used.
-- `outcome`: `helpful`, `ineffective` or `outdated`.
-- `evidence`: a nonempty array of nonempty strings describing the observed result.
-
-Reflect on rules actually used, not rules merely noticed. The working agent judges whether evidence
-supports a candidate and compares it with the full conventions for semantic duplicates and
-conflicts. The CLI validates structure and references; it does not establish truth or reuse, and no
-background model performs that judgment.
-
-Reflection arrays are upserts by `id`. Repeating an `id` updates that entry. Omitting an array or
-sending `[]` retains saved entries, so a checkpoint never erases reflection through omission. To
-retire a candidate, upsert it with status `rejected`; it remains historical but cannot be promoted.
-
-Normal checkpoint saves upsert records. When a free session's detailed handoff moves into an
-existing task, a same-`id` record with distinct content is an identity conflict: the merge must
-surface it and preserve both sources instead of silently replacing either. Resolve the record
-identity, reread, and retry.
-
-Task checkpoints update the notes' handoff region; journal keeps a result sentence and link.
-Selecting/creating a task moves the free session's detailed handoff and reflection into task notes.
-If the task already has a checkpoint, its progress and validation stay current. Read the imported
-free-session handoff separately and reconcile relevant details in the next checkpoint.
-
-Candidates remain checkpoint evidence. [Completion](completion.md) decides whether one is reusable
-and proposes any convention change; storing a candidate never changes a formal rule by itself.
+Task checkpoints update `notes.md` and write a short link in `journal.md`. Creating or starting a task moves a free session's handoff and reflection into `notes.md`; if the task already has a checkpoint, its progress stays authoritative and the free handoff is appended separately for reconciliation. Same-`id` reflection conflicts with distinct content block migration until resolved.

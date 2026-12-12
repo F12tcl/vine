@@ -70,10 +70,10 @@ class TestVineCore(unittest.TestCase):
         import time
 
         entered = threading.Event()
-        real_get = self.project.get_config
+        real_read = self.project.read_config
 
-        def slow_first_get():
-            cfg = real_get()
+        def slow_first_read():
+            cfg = real_read()
             if not entered.is_set():
                 entered.set()
                 time.sleep(0.1)
@@ -87,7 +87,7 @@ class TestVineCore(unittest.TestCase):
             except Exception as exc:  # pragma: no cover - surfaced by assertion below
                 errors.append(exc)
 
-        self.project.get_config = slow_first_get  # type: ignore[method-assign]
+        self.project.read_config = slow_first_read  # type: ignore[method-assign]
         try:
             first = threading.Thread(target=writer, args=("alpha", "one"))
             second = threading.Thread(target=writer, args=("beta", "two"))
@@ -97,12 +97,22 @@ class TestVineCore(unittest.TestCase):
             first.join(timeout=5)
             second.join(timeout=5)
         finally:
-            self.project.get_config = real_get  # type: ignore[method-assign]
+            self.project.read_config = real_read  # type: ignore[method-assign]
 
         self.assertEqual(errors, [])
         cfg = self.project.get_config()
         self.assertEqual(cfg.get("alpha"), "one")
         self.assertEqual(cfg.get("beta"), "two")
+
+    def test_damaged_config_is_repaired_before_it_is_replaced(self):
+        original = b'{"ponytail_mode": "ultra", "auto_distill": false,'
+        self.project.config_path.write_bytes(original)
+        with self.assertRaisesRegex(RuntimeError, "Repair"):
+            self.project.update_config({"platforms": ["claude"]})
+        self.assertEqual(self.project.config_path.read_bytes(), original)
+        with self.assertRaisesRegex(RuntimeError, "Repair"):
+            VineProject.initialize(self.temp_dir, force=True)
+        self.assertEqual(self.project.config_path.read_bytes(), original)
 
     def test_reinitialization_preserves_custom_specs(self):
         custom = {
@@ -154,9 +164,13 @@ class TestVineCore(unittest.TestCase):
         spec_file.write_text(spec_file.read_text(encoding="utf-8") + '\n> **Status**: `planning`  \n', encoding="utf-8")
         self.project.start_task(task["id"])
         self.assertNotIn("**Status**", spec_file.read_text(encoding="utf-8"))
-        self.assertEqual(self.project.get_task(task["id"])["status"], "active")
+        active = self.project.get_task(task["id"])
+        assert active is not None, "task record disappeared after start"
+        self.assertEqual(active["status"], "active")
         self.project.complete_task(task["id"])
-        self.assertEqual(self.project.get_task(task["id"])["status"], "done")
+        done = self.project.get_task(task["id"])
+        assert done is not None, "task record disappeared after completion"
+        self.assertEqual(done["status"], "done")
 
     def test_status_sync_leaves_a_task_without_a_spec_alone(self):
         task = self.project.create_task("No Spec Here")
@@ -305,6 +319,19 @@ class TestVineCore(unittest.TestCase):
         self.assertEqual(adr_file.name, "0001-use-in-memory-redis.md")
         adr_content = adr_file.read_text(encoding="utf-8")
         self.assertIn("Use In-Memory Redis", adr_content)
+
+    def test_start_task_ignores_archived_prefix_collisions_and_slugify_is_bounded(self):
+        first = self.project.create_task("Auth v1", slug="auth")
+        self.project.complete_task(first["id"], archive=True)
+        second = self.project.create_task("Auth v2", slug="auth-v2", auto_activate=False)
+        started = self.project.start_task("auth")
+        self.assertIsNotNone(started)
+        assert started is not None
+        self.assertEqual(started["id"], second["id"])
+
+        long_slug = slugify("a very long task title " * 10)
+        self.assertLessEqual(len(long_slug), 64)
+        self.assertFalse(long_slug.endswith("-"))
 
 
 if __name__ == "__main__":

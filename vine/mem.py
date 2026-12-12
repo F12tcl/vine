@@ -30,10 +30,10 @@ from __future__ import annotations
 
 import json
 import os
-from itertools import zip_longest
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from itertools import zip_longest
 from pathlib import Path
 from typing import Any
 
@@ -733,6 +733,7 @@ def refresh(
         if (
             isinstance(entry, dict)
             and entry.get("source") in scope
+            and session_belongs_to(entry, project_root)
             and Path(key).exists()
         ):
             continue
@@ -747,16 +748,26 @@ def refresh(
     selected = pending if limit is None else pending[:max(limit, 0)]
     for source_id, path in selected:
         digest = parse_session_file(path, source_id)
-        if digest and (session_belongs_to(digest, project_root) or not digest.get("project")):
-            sessions[str(path)] = digest
+        key = str(path)
+        if not digest:
+            continue
+        if session_belongs_to(digest, project_root) or not digest.get("project"):
+            sessions[key] = digest
             scanned += 1
+        elif key in sessions:
+            # A transcript rewritten for another project must not keep answering here.
+            del sessions[key]
+            removed += 1
 
     cache["sessions"] = sessions
     cache["refreshed_at"] = datetime.now(timezone.utc).isoformat()
     # Do not litter an empty cache file in a project that has no sessions at all;
-    # once a cache exists it is kept up to date, including removals.
+    # once a cache exists it is kept up to date, including removals. The negative
+    # cache is saved on its own too: a project whose only history is foreign still
+    # benefits from not re-reading those headers on every search.
     if sessions or cache_path(project_root).exists():
         save_cache(project_root, cache)
+    if sessions or ignored or cache_path(project_root).exists():
         _save_ignored_cache(project_root, ignored)
 
     return {
@@ -795,38 +806,62 @@ def _digest_fields(entry: dict[str, Any]) -> str:
 
 def _file_hits(source_id: str, path: Path, query: str, limit: int) -> list[dict[str, Any]]:
     """Scan one transcript's text for the query, preferring canonical messages over event mirrors."""
-    message_hits: list[dict[str, Any]] = []
+    canonical_hits: list[dict[str, Any]] = []
+    summary_hits: list[dict[str, Any]] = []
     event_hits: list[dict[str, Any]] = []
     seen_canonical = False
-    for lineno, data in _iter_lines(path):
-        if len(message_hits) >= limit:
-            break
-        if data is None:
-            continue
-        for role, text, kind in _entry_messages(data, source_id):
-            if kind == KIND_MESSAGE:
-                seen_canonical = True
-            elif kind == KIND_EVENT and seen_canonical:
+    prefilter = query.isascii() and not any(ord(c) < 0x20 or c in '\\"/<>&' for c in query)
+    try:
+        handle = path.open(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    with handle:
+        for lineno, raw_line in enumerate(handle, start=1):
+            if len(canonical_hits) + len(summary_hits) >= limit:
+                break
+            line = raw_line.strip()
+            if not line:
                 continue
-            position = text.lower().find(query)
-            if position < 0:
+            if (
+                prefilter
+                and query not in line.lower()
+                and (source_id != "codex" or seen_canonical or '"response_item"' not in line)
+            ):
                 continue
-            start = max(position - 60, 0)
-            hit = {
-                "source": source_id,
-                "path": str(path),
-                "session": path.stem,
-                "line": lineno,
-                "role": role,
-                "snippet": _truncate(text[start : start + TRUNCATE]),
-            }
-            if kind == KIND_EVENT:
-                if len(event_hits) < limit:
-                    event_hits.append(hit)
-            else:
-                message_hits.append(hit)
-            break
-    return message_hits[:limit] if seen_canonical else event_hits[:limit]
+            try:
+                data = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(data, dict):
+                continue
+            for role, text, kind in _entry_messages(data, source_id):
+                if kind == KIND_MESSAGE:
+                    seen_canonical = True
+                elif kind == KIND_EVENT and seen_canonical:
+                    continue
+                position = text.lower().find(query)
+                if position < 0:
+                    continue
+                start = max(position - 60, 0)
+                hit = {
+                    "source": source_id,
+                    "path": str(path),
+                    "session": path.stem,
+                    "line": lineno,
+                    "role": role,
+                    "snippet": _truncate(text[start : start + TRUNCATE]),
+                }
+                if kind == KIND_SUMMARY:
+                    summary_hits.append(hit)
+                elif kind == KIND_EVENT:
+                    if len(event_hits) < limit:
+                        event_hits.append(hit)
+                else:
+                    canonical_hits.append(hit)
+                break
+    # A compaction summary is neither canonical nor a mirror, so it survives either way.
+    primary = canonical_hits if seen_canonical else event_hits
+    return (primary + summary_hits)[:limit]
 
 
 def search(
@@ -848,9 +883,11 @@ def search(
         return {"hits": [], "scanned_files": 0, "capped": False}
 
     hits: list[dict[str, Any]] = []
+    digest_hits: dict[str, int] = {}
     cache = load_cache(project_root)
     cached = cache["sessions"]
     ignored = _load_ignored_cache(project_root)
+    recorded_ignored = False
 
     # 1. The digest already holds first/last message per session: answer from the
     #    cache when it can, which costs no file reads.
@@ -862,10 +899,12 @@ def search(
         if sources and entry.get("source") not in sources:
             continue
         if needle in _digest_fields(entry):
+            entry_path = entry.get("path", "")
+            digest_hits[entry_path] = len(hits)
             hits.append(
                 {
                     "source": entry.get("source", ""),
-                    "path": entry.get("path", ""),
+                    "path": entry_path,
                     "session": entry.get("id", ""),
                     "line": 0,
                     "role": "digest",
@@ -877,6 +916,8 @@ def search(
     encoded = encoded_project_name(project_root)
     names = _project_dir_names(project_root)
     scanned = 0
+    probed = 0
+    max_probes = max(max_files * 4, 200) if max_files > 0 else 0
     capped = False
     for source_id, path in iter_session_files(sources, env):
         if len(hits) >= limit:
@@ -884,13 +925,39 @@ def search(
         if scanned >= max_files:
             capped = True
             break
-        if not include_all and not _file_in_project(
-            project_root, path, cached, names, source_id, encoded=encoded, ignored=ignored
-        ):
-            continue
+        if not include_all:
+            key = str(path)
+            if source_id in ("claude", "pi") and key not in cached and not _dir_name_matches(path, encoded):
+                continue
+            if key not in cached and key not in ignored:
+                if probed >= max_probes:
+                    capped = True
+                    break
+                probed += 1
+            if not _file_in_project(
+                project_root, path, cached, names, source_id, encoded=encoded, ignored=ignored
+            ):
+                if key not in cached and key not in ignored:
+                    signature = _file_signature(path)
+                    if signature is not None:
+                        ignored[key] = [signature[0], signature[1]]
+                        recorded_ignored = True
+                continue
         scanned += 1
-        hits.extend(_file_hits(source_id, path, needle, limit - len(hits)))
+        key = str(path)
+        existing_idx = digest_hits.get(key)
+        remaining = limit - len(hits) + (1 if existing_idx is not None else 0)
+        file_hits = _file_hits(source_id, path, needle, remaining)
+        if file_hits and existing_idx is not None:
+            # Replace the coarse digest placeholder with the concrete line-numbered hit(s).
+            hits[existing_idx] = file_hits[0]
+            digest_hits.pop(key, None)
+            hits.extend(file_hits[1:])
+        else:
+            hits.extend(file_hits)
 
+    if recorded_ignored:
+        _save_ignored_cache(project_root, ignored)
     return {"hits": hits[:limit], "scanned_files": scanned, "capped": capped}
 
 

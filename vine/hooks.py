@@ -15,7 +15,13 @@ from typing import Literal
 
 from vine.assets import agents_md, read_asset
 from vine.assets.hooks.runtime import project_lock, write_text_atomic
-from vine.core import CONFIG_FILE, PACKAGE_PATH_FILE, VERSION_FILE, VINE_DIR, VineProject
+from vine.core import (
+    CONFIG_FILE,
+    PACKAGE_PATH_FILE,
+    VERSION_FILE,
+    VINE_DIR,
+    VineProject,
+)
 from vine.managed import (
     HASHES_FILE,
     MODE_CREATE_NEW,
@@ -108,6 +114,7 @@ def install_hooks(
     dry_run: bool = False,
     *,
     operation: Literal["configure", "update"] | None = None,
+    portable: bool | None = None,
 ) -> dict:
     """Bring a project's platform files in line with the shipped assets.
 
@@ -120,6 +127,10 @@ def install_hooks(
 
     project = VineProject(project_root)
     project_root = project.root_dir
+    if operation:
+        # A configuration write must never be based on a config it could not read:
+        # replacing a damaged file silently resets the user's recorded choices.
+        project.read_config()
 
     def selection() -> list[str]:
         requested = project.get_config().get("platforms") if operation == "update" else platforms
@@ -185,9 +196,10 @@ def install_hooks(
 
         # Preflight every destination before writing any of them. In particular, a
         # linked skill directory must not be discovered after settings were changed.
+        use_portable = bool(project.get_config().get("portable_hooks", False)) if portable is None else portable
         sync_plan = plan_sync(project_root, templates, mode=mode, retired=retired, manifest=manifest)
         pending, result["skipped_merged"], merged_writes = plan_merged_surfaces(
-            project_root, selected
+            project_root, selected, portable=use_portable
         )
         result["retired_merged"], retired_updates = plan_retired_merged_surfaces(project_root)
         result.update(sync_plan.result)
@@ -201,8 +213,13 @@ def install_hooks(
         result.update(apply_sync(project_root, sync_plan))
         write_package_path(project_root)
         if operation == "configure":
-            configured = set(project.get_config().get("platforms", []))
-            project.update_config({"platforms": sorted(configured | set(selected))})
+            cfg = project.get_config()
+            updates: dict = {"platforms": sorted(set(cfg.get("platforms", [])) | set(selected))}
+            if portable is not None:
+                updates["portable_hooks"] = portable
+            project.update_config(updates)
+        elif operation == "update" and portable is not None:
+            project.update_config({"portable_hooks": portable})
         if operation:
             project.ensure_gitignore()
             project.write_version()

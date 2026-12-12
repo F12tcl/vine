@@ -116,8 +116,9 @@ class TestVineDistill(unittest.TestCase):
             "`MAX_ROWS` is fixed (20), configure it when exports grow",
             "one worker (per process), revisit when `jobs > 1`",
         ]
+        prefixes = ("- ", "* ", "+ ")
         (self.project.tasks_dir / task["id"] / "notes.md").write_text(
-            "\n".join(f"{prefix}shortcut: {debt}" for prefix, debt in zip(("- ", "* ", "+ "), debts))
+            "\n".join(f"{prefixes[index]}shortcut: {debt}" for index, debt in enumerate(debts))
             + "\nshortcut:\nshortcut: None\nshortcut: <the limit>, <when to upgrade>\n",
             encoding="utf-8",
         )
@@ -344,6 +345,7 @@ class TestVineDistill(unittest.TestCase):
         conventions = self.project.spec_dir / "conventions.md"
         original = conventions.read_text(encoding="utf-8")
         archived = self.project.complete_task(task["id"], archive=True)
+        assert archived is not None, "task did not complete"
         result = distill_task_experience(self.project, archived["_dir"])
         self.assertEqual(result["task_id"], task["id"])
         self.assertEqual(conventions.read_text(encoding="utf-8"), original)
@@ -386,6 +388,126 @@ class TestVineDistill(unittest.TestCase):
         )
         with self.assertRaisesRegex(ValueError, "Malformed vine-rules block"):
             distill_task_experience(self.project, broken["id"])
+
+    def test_provenance_receipts_stay_out_of_conventions_and_duplicate_legacy_is_silent(self):
+        conv = self.project.spec_dir / "conventions.md"
+        task = self.project.create_task("Clean conventions")
+        (self.project.tasks_dir / task["id"] / "notes.md").write_text(
+            "```vine-rules\n"
+            '[{"op": "add", "new": "- Keep conventions free of receipt comments", "reason": "verified"}]\n'
+            "```\n",
+            encoding="utf-8",
+        )
+        res = distill_task_experience(self.project, task["id"])
+        self.assertTrue(res.get("updated_spec"))
+        saved = conv.read_text(encoding="utf-8")
+        self.assertIn("- Keep conventions free of receipt comments", saved)
+        self.assertNotIn("<!-- vine:rule:", saved)
+        self.assertTrue((self.project.spec_dir / ".rule-receipts.json").is_file())
+
+        # Re-distilling a task whose only legacy learning is already in conventions must not report updated_spec.
+        dup_task = self.project.create_task("Duplicate only")
+        (self.project.tasks_dir / dup_task["id"] / "notes.md").write_text(
+            "## Post-Task Learnings\n- Keep conventions free of receipt comments\n",
+            encoding="utf-8",
+        )
+        before = conv.read_bytes()
+        dup_res = distill_task_experience(self.project, dup_task["id"])
+        self.assertNotIn("updated_spec", dup_res)
+        self.assertEqual(dup_res["learnings"], [])
+        self.assertEqual(dup_res["skipped_duplicates"], 1)
+        self.assertEqual(conv.read_bytes(), before)
+
+    def test_receipt_write_failure_leaves_conventions_untouched_and_retryable(self):
+        from unittest.mock import patch
+
+        from vine import distill
+
+        conv = self.project.spec_dir / "conventions.md"
+        conv.write_text("# Rules\n- old rule\n", encoding="utf-8", newline="\n")
+        task = self.project.create_task("Rollback receipt failure")
+        (self.project.tasks_dir / task["id"] / "notes.md").write_text(
+            "```vine-rules\n"
+            '[{"op": "revise", "old": "- old rule", "new": "- new rule", "reason": "verified"}]\n'
+            "```\n",
+            encoding="utf-8",
+        )
+        before = conv.read_text(encoding="utf-8")
+        with patch.object(distill, "_save_receipts", side_effect=OSError("disk full")), \
+             self.assertRaises(OSError):
+            distill_task_experience(self.project, task["id"])
+        self.assertEqual(conv.read_text(encoding="utf-8"), before)
+
+        # Retry succeeds cleanly once disk writes recover.
+        res = distill_task_experience(self.project, task["id"])
+        self.assertTrue(res.get("updated_spec"))
+        self.assertIn("- new rule", conv.read_text(encoding="utf-8"))
+
+        # Corrupt .rule-receipts.json must raise rather than silently wiping provenance.
+        receipts_file = self.project.spec_dir / ".rule-receipts.json"
+        receipts_file.write_text("{corrupt", encoding="utf-8")
+        with self.assertRaisesRegex(RuntimeError, "Corrupt rule receipts"):
+            distill_task_experience(self.project, task["id"])
+
+    def test_interrupted_rule_text_write_is_reconciled_by_the_next_run(self):
+        from unittest.mock import patch
+
+        from vine import distill
+
+        conv = self.project.spec_dir / "conventions.md"
+        conv.write_text("# Rules\n- old rule\n", encoding="utf-8", newline="\n")
+        task = self.project.create_task("Interrupted rule commit")
+        (self.project.tasks_dir / task["id"] / "notes.md").write_text(
+            "```vine-rules\n"
+            '[{"op": "revise", "old": "- old rule", "new": "- new rule", "reason": "verified"}]\n'
+            "```\n",
+            encoding="utf-8",
+        )
+        real_write = distill.write_text_atomic
+
+        def fail_text_write(path, text):
+            if path == conv:
+                raise OSError("interrupted after the receipt write")
+            real_write(path, text)
+
+        with patch.object(distill, "write_text_atomic", side_effect=fail_text_write), \
+             self.assertRaises(OSError):
+            distill_task_experience(self.project, task["id"])
+        # The receipt is durable and the text is not; the retry must finish the change
+        # instead of reporting a vanished old text.
+        self.assertIn("- old rule", conv.read_text(encoding="utf-8"))
+        self.assertTrue((self.project.spec_dir / ".rule-receipts.json").is_file())
+        res = distill_task_experience(self.project, task["id"])
+        self.assertTrue(res.get("updated_spec"))
+        saved = conv.read_text(encoding="utf-8")
+        self.assertIn("- new rule", saved)
+        self.assertNotIn("- old rule", saved)
+
+    def test_interrupted_learning_write_is_retried_instead_of_skipped(self):
+        from unittest.mock import patch
+
+        from vine import distill
+
+        conv = self.project.spec_dir / "conventions.md"
+        conv.write_text("# Rules\n- keep\n", encoding="utf-8", newline="\n")
+        task = self.project.create_task("Interrupted learning commit")
+        (self.project.tasks_dir / task["id"] / "notes.md").write_text(
+            "## Post-Task Learnings\n- A durable lesson survives a failed write.\n", encoding="utf-8"
+        )
+        real_write = distill.write_text_atomic
+
+        def fail_text_write(path, text):
+            if path == conv:
+                raise OSError("interrupted after the receipt write")
+            real_write(path, text)
+
+        with patch.object(distill, "write_text_atomic", side_effect=fail_text_write), \
+             self.assertRaises(OSError):
+            distill_task_experience(self.project, task["id"])
+        # The receipt is durable and the text is not; the retry must still add the lesson.
+        res = distill_task_experience(self.project, task["id"])
+        self.assertEqual(res["learnings"], ["A durable lesson survives a failed write."])
+        self.assertIn("A durable lesson survives a failed write.", conv.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

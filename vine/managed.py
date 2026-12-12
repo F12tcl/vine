@@ -27,7 +27,12 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from vine.assets.hooks.runtime import WRITE_LOCK, find_root, local_path, write_text_atomic
+from vine.assets.hooks.runtime import (
+    WRITE_LOCK,
+    find_root,
+    local_path,
+    write_text_atomic,
+)
 
 HASHES_FILE = ".vine/.template-hashes.json"
 SCHEMA_VERSION = 1
@@ -92,6 +97,26 @@ def _inside_project(root: Path, relpath: str) -> bool:
     return True
 
 
+def manifest_status(root: Path) -> str:
+    """`absent`, `valid`, or `invalid` for the ownership record.
+
+    Read paths stay tolerant: a broken manifest means unknown ownership, which
+    safely downgrades every file to a reported conflict. Destructive paths must
+    check this first, because an unreadable record is not evidence that Vine owns
+    nothing — acting on that assumption deletes the user's edited files.
+    """
+    path = hashes_path(root)
+    if not path.exists():
+        return "absent"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return "invalid"
+    if not isinstance(data, dict) or data.get("__version") != SCHEMA_VERSION:
+        return "invalid"
+    return "valid" if isinstance(data.get("hashes"), dict) else "invalid"
+
+
 def load_manifest(root: Path) -> dict[str, str]:
     """Recorded relpath -> hash. Empty when absent, broken, or an older schema.
 
@@ -154,6 +179,16 @@ class SyncPlan:
     removals: list[tuple[str, Path]]
 
 
+def _require_readable_manifest(root: Path) -> None:
+    """Refuse ownership-dependent writes when the record exists but cannot be read."""
+    if manifest_status(root) != "invalid":
+        return
+    raise RuntimeError(
+        f"{HASHES_FILE} is unreadable or invalid. Restore it, for example from version "
+        "control, before uninstalling: without it Vine cannot tell its own files from yours."
+    )
+
+
 def plan_sync(
     root: Path,
     templates: dict[str, str],
@@ -162,6 +197,8 @@ def plan_sync(
     manifest: Mapping[str, str] | None = None,
 ) -> SyncPlan:
     """Validate and classify all managed and retired paths without writing to disk."""
+    if mode != MODE_FORCE:
+        _require_readable_manifest(root)
     next_manifest = dict(load_manifest(root) if manifest is None else manifest)
     # Validate the whole batch before any write can occur, including retirements and
     # conflict sidecars. A late invalid destination must not leave a partial update.
@@ -272,6 +309,7 @@ def sync(
 
 def plan_uninstall(root: Path) -> dict[str, list[str]]:
     """Split recorded files into safe-to-delete and user-modified (never delete)."""
+    _require_readable_manifest(root)
     manifest = load_manifest(root)
     plan: dict[str, list[str]] = {"managed": [], "modified": []}
 

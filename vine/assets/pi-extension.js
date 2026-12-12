@@ -13,10 +13,12 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
+import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { execFile } from 'node:child_process';
 
 const EXTENSION_DIR = path.dirname(fileURLToPath(import.meta.url));
+const ROOT_SUBCOMMANDS = new Set(['context', 'platforms', 'spec', 'mem', 'update']);
 
 function findVineRoot(startDir = process.cwd()) {
   let curr = path.resolve(startDir);
@@ -34,15 +36,89 @@ function findVineRoot(startDir = process.cwd()) {
 
 function bindSession(ctx) {
   const id = ctx?.sessionManager?.getSessionId?.();
-  if (id) process.env.VINE_SESSION_ID = id;
+  if (typeof id === 'string' && id.trim()) process.env.VINE_SESSION_ID = id.trim();
+  return (
+    (typeof id === 'string' && id.trim()) ||
+    process.env.VINE_SESSION_ID ||
+    process.env.CLAUDE_CODE_SESSION_ID ||
+    process.env.CODEX_THREAD_ID ||
+    ''
+  ).trim();
+}
+
+function statToken(filePath) {
+  try {
+    const s = fs.lstatSync(filePath);
+    return `${s.ino}:${s.mtimeMs}:${s.size}`;
+  } catch {
+    return '-';
+  }
+}
+
+function readLocalPointer(pointer) {
+  try {
+    const s = fs.lstatSync(pointer);
+    if (!s.isFile() || s.isSymbolicLink() || s.size > 256) return '';
+    return fs.readFileSync(pointer, 'utf8').trim();
+  } catch {
+    return '';
+  }
+}
+
+function contextFingerprint(root, identity) {
+  const vine = path.join(root, '.vine');
+  const pointer = identity
+    ? path.join(vine, '.sessions', `${createHash('sha256').update(identity).digest('hex')}.task`)
+    : path.join(vine, '.current-task');
+  const tasksDir = path.join(vine, 'tasks');
+  const watched = [
+    path.join(vine, 'config.json'),
+    path.join(vine, '.developer'),
+    path.join(vine, 'spec', 'conventions.md'),
+    path.join(vine, 'workspace', 'journal.md'),
+    path.join(vine, 'hooks', 'context.py'),
+    path.join(vine, '.mem', 'sessions.json'),
+    tasksDir,
+    pointer,
+  ];
+  const taskId = readLocalPointer(pointer);
+  if (taskId && !/[/\\:]/.test(taskId) && taskId !== '.' && taskId !== '..') {
+    const taskDir = path.join(tasksDir, taskId);
+    watched.push(
+      path.join(taskDir, 'task.json'),
+      path.join(taskDir, 'spec.md'),
+      path.join(taskDir, 'notes.md'),
+    );
+  }
+  try {
+    for (const entry of fs.readdirSync(tasksDir).sort()) {
+      watched.push(path.join(tasksDir, entry, 'task.json'));
+    }
+  } catch {}
+  return `${taskId}|${watched.map(statToken).join('|')}`;
+}
+
+function tokenizeArgs(input) {
+  const tokens = [];
+  const regex = /"([^"\\]*(?:\\.[^"\\]*)*)"|'([^']*)'|(\S+)/g;
+  let match;
+  while ((match = regex.exec(input || '')) !== null) {
+    tokens.push(match[1] !== undefined ? match[1].replace(/\\(["\\])/g, '$1') : (match[2] ?? match[3]));
+  }
+  return tokens;
+}
+
+function pythonBin() {
+  return process.env.PYTHON || (process.platform === 'win32' ? 'python' : 'python3');
 }
 
 function getVineContext(root) {
   const reader = path.join(root, '.vine', 'hooks', 'context.py');
-  const py = process.env.PYTHON || (process.platform === 'win32' ? 'python' : 'python3');
   return new Promise((resolve) => {
-    execFile(py, [reader, '--lightweight'], { cwd: root, encoding: 'utf8', timeout: 10000, windowsHide: true, env: process.env },
-      (error, stdout, stderr) => resolve(error ? `[Vine context unavailable] ${stderr || error.message}` : stdout));
+    execFile(pythonBin(), [reader, '--lightweight'], { cwd: root, encoding: 'utf8', timeout: 10000, windowsHide: true, env: process.env },
+      (error, stdout, stderr) => resolve(error
+        ? { ok: false, text: `[Vine context unavailable] ${stderr || error.message}` }
+        : { ok: true, text: stdout }));
   });
 }
 
@@ -70,15 +146,14 @@ function resolvePackageRoot(root) {
   return null;
 }
 
-function runVineCLI(args, packageRoot) {
+function runVineCLI(args, packageRoot, cwd = process.cwd()) {
   if (!packageRoot) return Promise.resolve(null);
-  const py = process.env.PYTHON || (process.platform === 'win32' ? 'python' : 'python3');
   const env = {
     ...process.env,
     PYTHONPATH: [packageRoot, process.env.PYTHONPATH].filter(Boolean).join(path.delimiter),
   };
   return new Promise((resolve) => {
-    execFile(py, ['-m', 'vine', ...args], { cwd: process.cwd(), encoding: 'utf8', timeout: 15000, windowsHide: true, env },
+    execFile(pythonBin(), ['-m', 'vine', ...args], { cwd, encoding: 'utf8', timeout: 15000, windowsHide: true, env },
       (error, stdout, stderr) => {
         if (error && !stdout && !stderr) resolve(`[!] ${error.message}`);
         else resolve((stdout || '') + (stderr || ''));
@@ -86,7 +161,19 @@ function runVineCLI(args, packageRoot) {
   });
 }
 
+async function readCachedContext(cache, root, identity) {
+  const key = `${root}\0${identity}\0${pythonBin()}`;
+  const fingerprint = contextFingerprint(root, identity);
+  const cached = cache.get(key);
+  if (cached && cached.fingerprint === fingerprint) return cached.text;
+  const fresh = await getVineContext(root);
+  if (fresh.ok && fresh.text) cache.set(key, { fingerprint, text: fresh.text });
+  else cache.delete(key);
+  return fresh.text;
+}
+
 export default function vineExtension(pi) {
+  const contextCache = new Map();
   const show = (ctx, text) => {
     if (ctx?.ui?.notify) ctx.ui.notify(text, 'info');
     else console.log(text);
@@ -95,17 +182,21 @@ export default function vineExtension(pi) {
   // Session start only binds host identity; context reading never indexes chat logs.
   pi.on('session_start', async (_event, ctx) => {
     bindSession(ctx);
-    const root = findVineRoot();
+    const root = findVineRoot(ctx?.cwd || process.cwd());
     if (!root) return;
     show(ctx, 'Vine Harness active (Ponytail + Socratic Frontier + Specs)');
   });
 
-  // 2. Context injection before each run
+  // Invalidate cached context on compaction so post-compaction runs recover fresh state.
+  pi.on('session_compact', async () => { contextCache.clear(); });
+
+  // 2. Context injection before each run; reuse cached lightweight context while key records
+  // are unchanged so systemPrompt stays byte-stable for prompt caching without spawning Python.
   pi.on('before_agent_start', async (event, ctx) => {
-    bindSession(ctx);
-    const root = findVineRoot();
+    const identity = bindSession(ctx);
+    const root = findVineRoot(ctx?.cwd || process.cwd());
     if (!root) return;
-    const vineCtx = await getVineContext(root);
+    const vineCtx = await readCachedContext(contextCache, root, identity);
     if (!vineCtx) return;
     return {
       systemPrompt:
@@ -132,10 +223,11 @@ export default function vineExtension(pi) {
 
   // 3. Slash commands
   pi.registerCommand('vine', {
-    description: 'Vine lifecycle: /vine [status | list | new <title> | done | review]',
+    description: 'Vine lifecycle: /vine [status | list | start <id> | new <title> | done | review | context | platforms]',
     handler: async (args, ctx) => {
       bindSession(ctx);
-      const tokens = (args || '').trim() ? args.trim().split(/\s+/) : [];
+      const cwd = ctx?.cwd || process.cwd();
+      const tokens = tokenizeArgs(args);
       const sub = tokens[0] || 'status';
       if (sub === 'review') {
         // Pi separates the skill name with a literal space; retain the argument text after it.
@@ -144,8 +236,8 @@ export default function vineExtension(pi) {
       if (sub === 'done' || sub === 'new') {
         return dispatchSkill(`vine ${args}`, ctx, 'Read the vine skill to plan or finish this task, then run the lifecycle command.');
       }
-      const cliArgs = ['task', sub, ...tokens.slice(1)];
-      const out = await runVineCLI(cliArgs, resolvePackageRoot(findVineRoot()));
+      const cliArgs = ROOT_SUBCOMMANDS.has(sub) ? [sub, ...tokens.slice(1)] : ['task', sub, ...tokens.slice(1)];
+      const out = await runVineCLI(cliArgs, resolvePackageRoot(findVineRoot(cwd)), cwd);
       show(ctx, out ?? `Run in your terminal: vine ${cliArgs.join(' ')}`);
     },
   });

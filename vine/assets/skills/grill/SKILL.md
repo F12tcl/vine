@@ -5,79 +5,40 @@ description: "Resolve material uncertainty in requirements or design through evi
 
 # Grill: settle the decisions that matter
 
-Use this for uncertain product intent, scope or design choices. Do not turn an already clear
-implementation request into an interview. Reuse the user's earlier answers and authorization.
+Use this for uncertain product intent, scope or design choices. Do not turn a clear implementation request into an interview; reuse earlier answers and authorization.
 
 ## Separate facts from decisions
 
-Follow [context recovery](../vine/references/context.md) unless already loaded for this run.
-Read full relevant task records and conventions; inspect code, callers, tests, configuration
-and specs before asking. Missing facts are your research work. Ask about goals, behavior,
-boundaries and trade-offs the repository cannot decide. Surface disagreements between
-documents and implementation.
+Recover context first (reuse fresh host context or run `vine context`; see [context recovery](../vine/references/context.md) if needed). Read full conventions, relevant specs and task records; inspect code, callers, tests and config before asking. Finding facts is your job—ask only about goals, behavior, boundaries and trade-offs the repository cannot answer. Surface contradictions between docs and code.
 
-Keep a working decision tree: what is settled, what remains open, and what depends on another
-answer. A question belongs in the current round only when its prerequisites are settled.
+Maintain a working decision tree: settled choices, open decisions, and dependencies. Only ask a question once its prerequisites are settled.
 
 ## Ask a frontier, then wait
 
-Ask the independent decisions that are ready now, usually two or three. One real question is
-better than filler. Keep questions dependent on an unanswered choice for a later round; continue
-independent investigation while waiting.
+Ask ready, independent decisions—usually 2–3 per round (one real question beats filler). Hold dependent questions for later rounds and continue independent investigation while waiting.
 
-For each question, give a short title, relevant evidence, concrete alternatives, and your
-recommended choice with its trade-off. Phrase it so "yes" accepts the recommendation.
+When the host provides a structured question tool (e.g. `ask_user_question`), prefer it for presenting concrete options and recommendations; otherwise present concise numbered items. For each question provide: short title, evidence found, concrete alternatives, and your recommended choice with its trade-off, phrased so "yes" accepts the recommendation.
 
-Example:
+> Q1 — Retry behavior: The endpoint has no idempotency key. I recommend leaving automatic retries disabled to avoid duplicate writes; the alternative adds idempotency to this task's scope. Keep automatic retries disabled?
 
-> Q1 — Retry behavior: The endpoint has no idempotency key. I recommend leaving automatic
-> retries disabled to avoid duplicate writes; the alternative adds idempotency to this task's
-> scope. Shall we keep automatic retries disabled?
+Update the decision tree after answers. Partial answers leave the rest open. Never silently decide for the user, treat silence as consent, or reopen settled decisions. Replace any question answerable from code with investigation.
 
-After an answer, update the decision tree and ask only what it unblocks. A partial answer leaves
-the other decisions open. Do not silently choose on the user's behalf, treat silence as consent,
-or repeatedly ask for a decision already settled. If the question can be answered from code,
-replace it with an investigation.
+## Actively sharpen the domain model
 
-## Actively improve the domain model
-
-- Challenge a term that conflicts with the glossary or with the user's other requirements.
-- Replace overloaded language with precise terms: for example, distinguish a Customer from a User.
-- Test proposed relationships with concrete boundary cases, such as partial cancellation or two owners.
-- Compare claimed behavior with code. Resolve a contradiction before recording it as settled fact.
+- Challenge terms that conflict with `.vine/spec/glossary.md` or other requirements.
+- Replace overloaded terms with distinct domain concepts (e.g. Customer vs User).
+- Probe proposed relationships with boundary cases (partial cancellation, concurrent owners).
+- Resolve contradictions between claimed behavior and existing code before recording them.
 
 ## Record once, where it belongs
 
-Read existing files before changing them. Capture settled information as it emerges; retain open
-questions explicitly in the task spec. Create a file only when it has real content.
-
-| Information | Authoritative location |
-| --- | --- |
-| Project purpose/use | README |
-| Architecture, module relationships and system boundaries | `.vine/spec/architecture.md` |
-| Domain vocabulary | `.vine/spec/glossary.md`, via `vine spec term` |
-| Task goal, scope, acceptance criteria and open decisions | `.vine/tasks/<id>/spec.md` |
-| Qualifying architectural decision and its rationale | `.vine/spec/adr/`, via `vine spec adr` |
-| Execution progress and candidate reusable lessons | Task `notes.md` |
-
-The glossary defines words, without code, implementation choices, TODOs or design rationale.
-Create an ADR only when the decision is **hard to reverse**, **surprising without context**, and
-**the result of a real trade-off**. All three are necessary. Otherwise keep it in the task spec.
-Reference an ADR from the task when needed; do not copy its rationale into multiple files.
-
-If there is no task, follow [context recovery](../vine/references/context.md) to create/select
-one only when the scope needs it; otherwise save to the free-session journal target.
+Read existing files before editing; create files only with real content. Follow the record-ownership table in `AGENTS.md`:
+- **Domain terms** → `vine spec term "<term>" "<definition>"` (`.vine/spec/glossary.md`; vocabulary only—no code, TODOs or design rationale).
+- **Qualifying ADRs** → `vine spec adr "<title>" ...` (`.vine/spec/adr/`) **only when all three hold**: hard to reverse, surprising without context, and a real trade-off. Otherwise keep in task `spec.md` and link without duplicating.
+- **Task goal, scope, observable acceptance & open questions** → `.vine/tasks/<id>/spec.md` (create a task only when scope warrants cross-session tracking; otherwise keep the session free).
 
 ## Stop at shared understanding
 
-The frontier is empty when relevant decisions are settled and no material assumption is hidden.
-Summarize the agreed scope, observable acceptance criteria and any explicit limits. Continue to
-implementation with [vine](../vine/SKILL.md) when already authorized; a planning-only request
-ends with the agreed spec.
-Do not add a second approval ceremony for decisions the user has already accepted.
+Stop when material decisions are settled and no hidden assumption remains. Summarize agreed scope, observable acceptance criteria and explicit limits. Proceed directly with [vine](../vine/SKILL.md) if implementation is already authorized; end with the agreed spec for planning-only requests (no extra approval ceremony for already-accepted decisions).
 
-After a useful decision round, significant blocker, or before handoff/compaction/end of a reply
-with substantive progress, follow [checkpoints](../vine/references/checkpoint.md).
-Save completed decisions, actual verification, remaining blockers and next steps. Reference their
-formal documents rather than duplicating the decisions in journal. Free sessions save to journal;
-creating or selecting a task moves their detailed handoff into its notes.
+Save settled decisions and remaining next steps via `vine checkpoint` (see [checkpoints](../vine/references/checkpoint.md)), referencing formal docs rather than duplicating them in the journal.

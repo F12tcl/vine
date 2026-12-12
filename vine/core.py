@@ -5,12 +5,20 @@ from __future__ import annotations
 import json
 import re
 from datetime import datetime, timezone
+from functools import wraps
 from pathlib import Path
 from typing import Any
-from functools import wraps
 
-from vine.assets.hooks.runtime import WRITE_LOCK, active_task_id, find_root, local_path, project_lock, task_pointer, write_text_atomic
 from vine.assets.hooks.records import migrate_free_handoff, read_record
+from vine.assets.hooks.runtime import (
+    WRITE_LOCK,
+    active_task_id,
+    find_root,
+    local_path,
+    project_lock,
+    task_pointer,
+    write_text_atomic,
+)
 from vine.managed import project_path
 
 VINE_DIR = ".vine"
@@ -67,12 +75,14 @@ def _locked(method):
     return run
 
 
-def slugify(text: str) -> str:
-    """Generate a clean URL/filename friendly slug from text."""
+def slugify(text: str, max_length: int = 64) -> str:
+    """Generate a clean URL/filename friendly slug bounded for cross-platform path limits."""
     # Convert non-alphanumeric (except hyphens and underscores) to hyphens
     s = re.sub(r"[^\w\s-]", "", text.strip().lower())
     s = re.sub(r"[\s_]+", "-", s)
     s = re.sub(r"-+", "-", s).strip("-")
+    if max_length > 0 and len(s) > max_length:
+        s = s[:max_length].rstrip("-")
     return s or "task"
 
 
@@ -84,6 +94,24 @@ def _read_json_object(path: Path) -> dict[str, Any]:
     except (OSError, ValueError):
         return {}
     return data if isinstance(data, dict) else {}
+
+
+def _read_json_object_strict(path: Path) -> dict[str, Any]:
+    """Parse a JSON object, refusing to treat a damaged file as empty state.
+
+    Mutating callers use this so an unreadable config cannot be replaced by a
+    fresh one, which would silently reset every recorded choice.
+    """
+    if not path.exists():
+        return {}
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError) as exc:
+        raise RuntimeError(f"Cannot read {path}: {exc}. Repair it before changing this project.") from exc
+    if not isinstance(data, dict):
+        raise RuntimeError(f"Cannot read {path}: expected a JSON object. Repair it before changing this project.")
+    return data
 
 
 def _write_json_object(path: Path, data: dict[str, Any]) -> None:
@@ -202,7 +230,7 @@ class VineProject:
             "mem_recent": 3,  # how many past sessions to summarise
             "platforms": [],
         }
-        _write_json_object(self.config_path, {**default_config, **self.get_config()})
+        _write_json_object(self.config_path, {**default_config, **self.read_config()})
 
         self.write_version()
         if developer:
@@ -258,13 +286,17 @@ class VineProject:
             )
 
     def get_config(self) -> dict[str, Any]:
-        """Read current project configuration."""
+        """Read current project configuration (tolerant, for read-only reporting)."""
         return _read_json_object(local_path(self.root_dir, self.config_path))
+
+    def read_config(self) -> dict[str, Any]:
+        """Read configuration for a mutation, failing loudly when it is damaged."""
+        return _read_json_object_strict(local_path(self.root_dir, self.config_path))
 
     @_locked
     def update_config(self, updates: dict[str, Any]) -> None:
         """Update and persist project configuration."""
-        cfg = self.get_config()
+        cfg = self.read_config()
         cfg.update(updates)
         self.set_config(cfg)
 
@@ -456,7 +488,45 @@ class VineProject:
         data["_dir"] = str(task_dir)
         return data
 
-    def _resolve_task_dir(self, identifier: str) -> Path | None:
+    def matching_tasks(self, identifier: str, *, include_archived: bool = False) -> list[Path]:
+        """Return matching task directories, prioritizing active tasks over archived ones."""
+        if not identifier.strip() or identifier in (".", "..") or any(char in identifier for char in "/\\:"):
+            return []
+        local_path(self.root_dir, self.tasks_dir)
+        active_root = self.tasks_dir.resolve()
+        active_candidates = [
+            path for path in self.tasks_dir.glob("*")
+            if (path / "task.json").is_file()
+            and path.resolve() == path.absolute()
+            and path.resolve().parent == active_root
+        ]
+        active_exact = [path for path in active_candidates if path.name == identifier]
+        if active_exact:
+            return active_exact
+        active_partial = [path for path in active_candidates if identifier in path.name]
+        if not include_archived:
+            return active_partial
+        local_path(self.root_dir, self.archive_dir)
+        archive_root = self.archive_dir.resolve()
+        archived_candidates = [
+            path for path in self.archive_dir.glob("*/*")
+            if (path / "task.json").is_file()
+            and path.resolve() == path.absolute()
+            and path.resolve().parent.parent == archive_root
+        ]
+        # Legacy IDs can appear in several archives, including collision-safe folders.
+        archived_exact = [
+            path for path in archived_candidates
+            if path.name == identifier
+            or _read_json_object(local_path(self.root_dir, path / "task.json")).get("id") == identifier
+        ]
+        if archived_exact:
+            return archived_exact
+        if active_partial:
+            return active_partial
+        return [path for path in archived_candidates if identifier in path.name]
+
+    def _resolve_task_dir(self, identifier: str, *, include_archived: bool = True) -> Path | None:
         """Resolve exact IDs before partial matches, within task/archive boundaries."""
         if not identifier.strip():
             return None
@@ -464,7 +534,7 @@ class VineProject:
         local_path(self.root_dir, self.archive_dir)
         requested = Path(identifier)
         if requested.is_absolute():
-            if requested.parent != self.tasks_dir and requested.parent.parent != self.archive_dir:
+            if requested.parent != self.tasks_dir and (not include_archived or requested.parent.parent != self.archive_dir):
                 return None
             try:
                 metadata = local_path(self.root_dir, requested / "task.json")
@@ -481,24 +551,13 @@ class VineProject:
             return None
         if metadata.is_file():
             return direct
-        candidates = [
-            path for path in [*self.tasks_dir.glob("*"), *self.archive_dir.glob("*/*")]
-            if (path / "task.json").is_file()
-            and path.resolve() == path.absolute()
-            and (path.resolve().parent == self.tasks_dir.resolve()
-                 or path.resolve().parent.parent == self.archive_dir.resolve())
-        ]
-        exact = [path for path in candidates if path.name == identifier]
-        # Legacy IDs can appear in several archives, including collision-safe folders.
-        archived_exact = [path for path in candidates if path.parent != self.tasks_dir
-                          and _read_json_object(local_path(self.root_dir, path / "task.json")).get("id") == identifier]
-        matches = archived_exact or exact or [path for path in candidates if identifier in path.name]
+        matches = self.matching_tasks(identifier, include_archived=include_archived)
         return matches[0] if len(matches) == 1 else None
 
     @_locked
     def start_task(self, identifier: str) -> dict[str, Any] | None:
         """Set task status to active and make it the active task."""
-        task_dir = self._resolve_task_dir(identifier)
+        task_dir = self._resolve_task_dir(identifier, include_archived=False)
         if not task_dir or task_dir.parent != self.tasks_dir:
             return None
 
@@ -577,12 +636,12 @@ class VineProject:
     @_locked
     def archive_task(self, identifier: str, *, clear_active: bool = True) -> Path | None:
         """Move a completed task to archive/<YYYY-MM>/."""
-        task_dir = self._resolve_task_dir(identifier)
+        task_dir = self._resolve_task_dir(identifier, include_archived=False)
         if not task_dir or not task_dir.is_relative_to(self.tasks_dir):
             return None
 
         task = self.get_task(str(task_dir))
-        if task and task.get("status") != "done":
+        if not task or task.get("status") != "done":
             # Refuse to shelve unfinished work: it would vanish from the task list.
             return None
 

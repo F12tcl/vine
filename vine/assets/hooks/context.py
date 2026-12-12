@@ -14,11 +14,43 @@ from pathlib import Path
 sys.dont_write_bytecode = True
 
 if __package__:
-    from .runtime import WRITE_LOCK, active_task_id, find_root, local_path, read_json, read_text, revision, session_id
-    from .records import checkpoint_target, handoff, journal_spans, markdown_lines, read_record, validate_reflection
+    from .records import (
+        checkpoint_target,
+        handoff,
+        journal_spans,
+        markdown_lines,
+        read_record,
+        validate_reflection,
+    )
+    from .runtime import (
+        WRITE_LOCK,
+        active_task_id,
+        find_root,
+        local_path,
+        read_json,
+        read_text,
+        revision,
+        session_id,
+    )
 else:
-    from runtime import WRITE_LOCK, active_task_id, find_root, local_path, read_json, read_text, revision, session_id
-    from records import checkpoint_target, handoff, journal_spans, markdown_lines, read_record, validate_reflection
+    from records import (
+        checkpoint_target,
+        handoff,
+        journal_spans,
+        markdown_lines,
+        read_record,
+        validate_reflection,
+    )
+    from runtime import (
+        WRITE_LOCK,
+        active_task_id,
+        find_root,
+        local_path,
+        read_json,
+        read_text,
+        revision,
+        session_id,
+    )
 
 CONTEXT_BUDGET = 18000  # Characters, including paths and omission notices.
 BRIEF_CONVENTIONS_LIMIT = 2800
@@ -27,6 +59,33 @@ _STOP_TERMS = {
     "when", "should", "must", "in", "on", "to", "of", "is", "be", "as", "at",
     "by", "or", "an", "it", "if", "no", "so", "up", "do", "we", "my",
 }
+
+
+def _parent_boundary(parent: Path, resolved_root: Path, cache: dict[Path, str]) -> str:
+    """Validate and memoize the entire ancestor chain up to resolved_root."""
+    state = cache.get(parent)
+    if state is not None:
+        return state
+    chain: list[Path] = []
+    curr = parent
+    while curr not in cache:
+        if not curr.is_relative_to(resolved_root) or curr.resolve() != curr:
+            state = "unsafe"
+            break
+        if (curr / ".vine").exists():
+            state = "nested" if curr != resolved_root else "ok"
+            break
+        chain.append(curr)
+        if curr == resolved_root or curr.parent == curr:
+            state = "ok" if curr == resolved_root else "unsafe"
+            break
+        curr = curr.parent
+    else:
+        state = cache[curr]
+    for node in chain:
+        cache[node] = state
+    cache[parent] = state
+    return state
 
 
 def code_state(root: Path) -> str:
@@ -47,7 +106,8 @@ def code_state(root: Path) -> str:
         ).stdout
         resolved_root = root.resolve()
         paths = set(others_out.split(b"\0")) - {b""}
-        linked = set()
+        submodules: set[bytes] = set()
+        symlinks: set[bytes] = set()
         for line in staged_out.split(b"\0"):
             if not line:
                 continue
@@ -55,8 +115,10 @@ def code_state(root: Path) -> str:
             if not sep or not name:
                 return "unknown"
             paths.add(name)
-            if meta.startswith((b"160000 ", b"120000 ")):
-                linked.add(name)
+            if meta.startswith(b"160000 "):
+                submodules.add(name)
+            elif meta.startswith(b"120000 "):
+                symlinks.add(name)
         parent_state: dict[Path, str] = {resolved_root: "ok"}
         digest = hashlib.sha256()
         for name in sorted(paths):
@@ -64,25 +126,30 @@ def code_state(root: Path) -> str:
             if relative.parts[0] in (".vine", WRITE_LOCK):
                 continue
             path = resolved_root / relative
-            parent = path.parent
-            state = parent_state.get(parent)
-            if state is None:
-                # Cache boundary validation per parent directory; nested Vine projects stay isolated.
-                if not parent.is_relative_to(resolved_root) or parent.resolve() != parent:
-                    state = "unsafe"
-                elif find_root(parent) != resolved_root:
-                    state = "nested"
-                else:
-                    state = "ok"
-                parent_state[parent] = state
+            state = _parent_boundary(path.parent, resolved_root, parent_state)
             if state == "nested":
                 continue
-            if state == "unsafe" or name in linked:
+            if state == "unsafe" or name in submodules:
                 return "unknown"
             try:
                 metadata = path.lstat()
             except (FileNotFoundError, NotADirectoryError):
                 # An absent path contributes nothing, including after staging its deletion.
+                continue
+            if stat.S_ISLNK(metadata.st_mode):
+                if name not in symlinks:
+                    return "unknown"
+                raw_target = os.readlink(path)
+                target_path = (path.parent / raw_target).resolve()
+                if (
+                    not target_path.is_relative_to(resolved_root)
+                    or _parent_boundary(target_path.parent, resolved_root, parent_state) != "ok"
+                    or (target_path != resolved_root and (target_path / ".vine").exists())
+                ):
+                    return "unknown"
+                # Hash the in-repo symlink target string itself without dereferencing its bytes.
+                target_bytes = os.fsencode(raw_target)
+                digest.update(b"symlink\0" + name + b"\0" + target_bytes + b"\0")
                 continue
             if not stat.S_ISREG(metadata.st_mode):
                 return "unknown"
@@ -119,12 +186,32 @@ def _terms(text: str) -> set[str]:
     return terms - _STOP_TERMS
 
 
+def _core_prefix(visible: str) -> tuple[str, bool]:
+    """Return the core conventions prefix and whether later sections were split off."""
+    prefix, separator, _ = visible.partition("## Distilled Learnings & Technical Debt")
+    if separator:
+        return prefix, True
+    # Projects using only explicit vine-rules may never create the legacy heading;
+    # keep the core opening section(s) within budget and cut on a clean line boundary.
+    if len(visible) <= BRIEF_CONVENTIONS_LIMIT:
+        return visible, False
+    cut = visible.rfind("\n\n", 0, 1400)
+    if cut <= 0:
+        cut = visible.rfind("\n", 0, 1400)
+    return (visible[:cut] if cut > 0 else visible[:1400]), True
+
+
 def _conventions_view(raw: str, query: str, source: Path, *, brief: bool = False) -> str:
     visible = re.sub(r"(?m)^<!-- vine:rule:.*?-->\n?", "", raw)
-    prefix, separator, _ = visible.partition("## Distilled Learnings & Technical Debt")
+    prefix, has_tail = _core_prefix(visible)
     too_long = len(visible) > (BRIEF_CONVENTIONS_LIMIT if brief else 3500)
-    core_view = (prefix.rstrip() + f"\n[Additional rules omitted. Read full source: {source}]"
-                 if brief and separator and too_long else visible)
+    omitted_chars = max(0, len(visible) - len(prefix.rstrip()))
+    core_view = (
+        prefix.rstrip()
+        + f"\n[Omitted {omitted_chars} characters of additional rules. Read full source: {source}]"
+        if brief and has_tail and too_long
+        else visible
+    )
     terms = _terms(query)
     if not terms or not too_long:
         return core_view
@@ -224,7 +311,7 @@ def context_data(root: Path, *, lightweight: bool = False, query: str = "") -> d
     vine = root / ".vine"
     state = "unknown" if lightweight else code_state(root)
     identity = session_id()
-    data = {"root": str(root), "session": identity, "code_state": state}
+    data: dict[str, object] = {"root": str(root), "session": identity, "code_state": state}
     checkpoint_path = checkpoint_text = None
     try:
         checkpoint_path = checkpoint_target(root)
@@ -262,17 +349,18 @@ def context_data(root: Path, *, lightweight: bool = False, query: str = "") -> d
         architecture = vine / "spec/architecture.md"
         add("Architecture", _read(root, architecture), architecture, 1000)
     active_id = active_task_id(vine)
+    active_dir: Path | None = None
     metadata, task_title, spec, notes, record = "", "", "", "", {}
     if active_id:
-        directory = vine / "tasks" / active_id
-        metadata = _read(root, directory / "task.json")
+        active_dir = vine / "tasks" / active_id
+        metadata = _read(root, active_dir / "task.json")
         try:
             parsed_meta = json.loads(metadata or "{}")
             task_title = str(parsed_meta.get("title", "")) if isinstance(parsed_meta, dict) else ""
         except ValueError:
             task_title = ""
-        spec = _read(root, directory / "spec.md")
-        notes_path = directory / "notes.md"
+        spec = _read(root, active_dir / "spec.md")
+        notes_path = active_dir / "notes.md"
         notes = (checkpoint_text if checkpoint_path == notes_path and checkpoint_text is not None
                  else _read(root, notes_path))
         record = handoff(notes)
@@ -285,13 +373,13 @@ def context_data(root: Path, *, lightweight: bool = False, query: str = "") -> d
     if mode in ("lite", "ultra"):
         parts.append(f"Ponytail level: `{mode}` — " + {"lite": "build what was asked, and name the smaller option in one line instead of taking it", "ultra": "also question the request itself: push back on any part the need does not justify"}[mode])
 
-    if active_id:
+    if active_id and active_dir is not None:
         task_text = metadata + "\n" + spec
         if lightweight:
             goal = re.search(r"(?ims)^##[ \t]+(?:\d+[.)][ \t]*)?(?:goal\b|目标)[^\n]*\n(.*?)(?=^#{1,2}[ \t]|\Z)", spec)
             task_text = goal[1].strip() if goal else spec or metadata
-        add(f"Bound task: {active_id}", task_text, directory / "spec.md", 600 if lightweight else 1800)
-        source = directory / "notes.md"
+        add(f"Bound task: {active_id}", task_text, active_dir / "spec.md", 600 if lightweight else 1800)
+        source = active_dir / "notes.md"
         if "completed" in record:
             body = _resume_text(record, source) if lightweight else _handoff_text(record, state)
         else:
@@ -333,6 +421,8 @@ def context_data(root: Path, *, lightweight: bool = False, query: str = "") -> d
     add("Other unfinished tasks", "\n".join(shown) or "None.", vine / "tasks", 2300)
 
     journal = vine / "workspace/journal.md"
+    raw = ""
+    entries: list[tuple[str | None, slice]] = []
     if not lightweight or (identity and not active_id):
         raw = (checkpoint_text if checkpoint_path == journal and checkpoint_text is not None
                else _read(root, journal))
@@ -389,8 +479,9 @@ def main() -> None:
     root = find_root()
     if not root:
         parser.error("No Vine project found.")
-    if hasattr(sys.stdout, "reconfigure"):
-        sys.stdout.reconfigure(encoding="utf-8")
+    reconfigure = getattr(sys.stdout, "reconfigure", None)
+    if callable(reconfigure):
+        reconfigure(encoding="utf-8")
     data = context_data(root, lightweight=args.lightweight, query=args.query)
     print(json.dumps(data, ensure_ascii=False) if args.json else data["text"])
 

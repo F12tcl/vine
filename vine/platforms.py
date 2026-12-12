@@ -113,17 +113,20 @@ SUPPORTED_PLATFORMS: tuple[str, ...] = tuple(PLATFORMS)
 DEFAULT_PLATFORMS: tuple[str, ...] = tuple(PLATFORMS)
 
 
-def resolve_python_command() -> str:
+def resolve_python_command(*, portable: bool = False) -> str:
     """Interpreter used in generated hook commands.
 
-    The interpreter running the CLI is the one guaranteed to exist, so prefer it;
-    `python` alone is missing on most macOS/Linux installs.
+    By default, prefer the interpreter running the CLI because it is guaranteed to
+    exist. When `portable=True`, emit a bare `python3`/`python` name so shared
+    hook settings stay portable across machines and virtual environments.
 
     Returned bare, never quoted: it is the exec-form `command`, so it is spawned
     directly and quoting would make the quotes part of the filename. An absolute
     path containing spaces is one valid executable there. Forward slashes keep it
     working in Git Bash too, where backslashes are escapes.
     """
+    if portable:
+        return "python" if os.name == "nt" else "python3"
     exe = sys.executable or ("python" if os.name == "nt" else "python3")
     if os.name == "nt":
         exe = exe.replace("\\", "/")
@@ -138,31 +141,68 @@ def _ps_quote(value: str) -> str:
     return "'" + value.translate(_PS_SINGLE_QUOTES) + "'"
 
 
-def hook_events(project_root: Path, platform: str) -> dict[str, list[dict]]:
+def hook_events(project_root: Path, platform: str, *, portable: bool = False) -> dict[str, list[dict]]:
     """Claude accepts exec arguments; Codex requires a complete shell command.
 
-    Codex has no CLAUDE_PROJECT_DIR substitution. Resolve its scripts at install
-    time so a later hook can run from any subdirectory of the project.
+    Codex has no CLAUDE_PROJECT_DIR substitution. By default its scripts are resolved
+    at install time so a hook runs from any subdirectory. `portable=True` keeps the
+    committed settings machine-independent instead: PATH python plus a resolver that
+    finds `.vine/hooks/` by walking up from the working directory.
     """
-    python = resolve_python_command()
+    python = resolve_python_command(portable=portable)
     events = {}
     for event, script, timeout in _HOOKS:
         hook = {"type": "command", "timeout": timeout}
         if platform == "codex":
-            script_path = (project_root.resolve() / script).as_posix()
-            hook["command"] = shlex.join([python, script_path])
-            if os.name == "nt":
-                # Codex runs Windows hook commands via PowerShell (-NoProfile -Command),
-                # where quoted executables need `&` and single quotes block `$`/backtick expansion.
-                # Pre-PowerShell Codex builds and cmd.exe /C fallbacks are not supported by this syntax.
-                hook["commandWindows"] = f"& {_ps_quote(python)} {_ps_quote(script_path)}"
+            if portable:
+                code = _inline_hook_command(script)
+                hook["command"] = shlex.join(["python3", "-c", code])
+                hook["commandWindows"] = f"& {_ps_quote('python')} {_ps_quote('-c')} {_ps_quote(code)}"
+            else:
+                script_path = (project_root.resolve() / script).as_posix()
+                hook["command"] = shlex.join([python, script_path])
+                if os.name == "nt":
+                    # Codex runs Windows hook commands via PowerShell (-NoProfile -Command),
+                    # where quoted executables need `&` and single quotes block `$`/backtick expansion.
+                    # Pre-PowerShell Codex builds and cmd.exe /C fallbacks are not supported by this syntax.
+                    hook["commandWindows"] = f"& {_ps_quote(python)} {_ps_quote(script_path)}"
         else:
             hook.update(command=python, args=[f"${{CLAUDE_PROJECT_DIR}}/{script}"])
-        group = {"hooks": [hook]}
+        group: dict[str, object] = {"hooks": [hook]}
         if event == "SessionStart":
             group["matcher"] = "startup|resume|clear|compact"
         events[event] = [group]
     return events
+
+
+def _inline_hook_command(script: str) -> str:
+    """A PATH-python command that locates `script` from any project subdirectory.
+
+    Codex runs a hook command in the session's working directory, so a bare
+    repo-relative path breaks inside a subdirectory. This resolver walks up to the
+    project instead, which keeps the committed settings machine-independent.
+    """
+    hooks = script.rpartition("/")[0]
+    name = script.rpartition("/")[2]
+    return (
+        "import runpy,sys;from pathlib import Path;"
+        f"d=next((p for p in (Path.cwd(),*Path.cwd().parents) if (p/'{hooks}/{name}').is_file()),None);"
+        f"d or sys.exit('vine: no {script} above '+str(Path.cwd()));"
+        f"sys.path.insert(0,str(d/'{hooks}'));"
+        f"runpy.run_path(str(d/'{script}'),run_name='__main__')"
+    )
+
+
+def _inline_hook(argv: Sequence[str]) -> str | None:
+    """The hook script a `python -c` resolver targets, when this is one."""
+    if len(argv) != 3 or argv[1] != "-c" or "runpy.run_path(" not in argv[2]:
+        return None
+    return next((script for script in _HOOK_PATHS if script in argv[2]), None)
+
+
+def _inline_runs_hook(argv: Sequence[str]) -> bool:
+    script = _inline_hook(argv)
+    return script is not None and _runs_hook(argv[0], script)
 
 
 def _runs_hook(executable: object, script: object) -> bool:
@@ -185,11 +225,13 @@ def _shell_runs_hook(text: object, *, windows: bool = False) -> bool:
         return False
     if windows and text.startswith("& "):
         # The PowerShell emitter doubles literal single quotes (including smart quotes).
-        pair = re.fullmatch(r"& '((?:[^']|'')*)' '((?:[^']|'')*)'", text)
-        if not pair:
+        words = re.findall(r"'((?:[^']|'')*)'", text)
+        if not words:
             return False
-        exe, script = (re.sub(r"(['\u2018-\u201b])\1", r"\1", word) for word in pair.groups())
-        return text == f"& {_ps_quote(exe)} {_ps_quote(script)}" and _runs_hook(exe, script)
+        unescaped = [re.sub(r"(['\u2018-\u201b])\1", r"\1", word) for word in words]
+        if text != "& " + " ".join(_ps_quote(word) for word in unescaped):
+            return False
+        return _runs_hook(*unescaped) if len(unescaped) == 2 else _inline_runs_hook(unescaped)
 
     # Early releases used native interpreter paths and a relative script. Codex also
     # shipped a Windows override with double-quoted paths. Backslashes are literal here.
@@ -207,7 +249,9 @@ def _shell_runs_hook(text: object, *, windows: bool = False) -> bool:
         argv = shlex.split(text)
     except ValueError:  # Malformed user command: leave it alone.
         return False
-    return len(argv) == 2 and shlex.join(argv) == text and _runs_hook(*argv)
+    if len(argv) != 2 and not _inline_hook(argv):
+        return False
+    return shlex.join(argv) == text and (_runs_hook(*argv) if len(argv) == 2 else _inline_runs_hook(argv))
 
 
 def _is_vine_command(command: object) -> bool:
@@ -444,7 +488,7 @@ def retired_templates() -> tuple[str, ...]:
 
 
 def plan_merged_surfaces(
-    root: Path, platforms: Sequence[str]
+    root: Path, platforms: Sequence[str], *, portable: bool = False
 ) -> tuple[list[str], list[tuple[str, str]], list[tuple[Path, dict]]]:
     """Validate and compute hook merges for each platform's settings file in one read."""
     touched: list[str] = []
@@ -463,10 +507,9 @@ def plan_merged_surfaces(
             if data is None:
                 skipped.append((relpath, "not a JSON object - left untouched"))
                 continue
-            if _merge_hook_data(data, hook_events(root, name)):
-                if relpath not in touched:
-                    touched.append(relpath)
-                    writes.append((path, data))
+            if _merge_hook_data(data, hook_events(root, name, portable=portable)) and relpath not in touched:
+                touched.append(relpath)
+                writes.append((path, data))
 
     return touched, skipped, writes
 

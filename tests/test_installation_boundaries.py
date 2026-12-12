@@ -10,10 +10,22 @@ from pathlib import Path
 from vine.core import VineProject
 from vine.hooks import install_hooks, uninstall_hooks, write_package_path
 from vine.managed import (
-    HASHES_FILE, MODE_CREATE_NEW, MODE_FORCE, MODE_SAFE, MODE_SKIP_ALL,
-    apply_uninstall, hash_text, load_manifest, save_manifest, sync,
+    HASHES_FILE,
+    MODE_CREATE_NEW,
+    MODE_FORCE,
+    MODE_SAFE,
+    MODE_SKIP_ALL,
+    apply_uninstall,
+    hash_text,
+    load_manifest,
+    save_manifest,
+    sync,
 )
-from vine.platforms import apply_merged_surfaces, remove_merged_surfaces, remove_retired_merged_surfaces
+from vine.platforms import (
+    apply_merged_surfaces,
+    remove_merged_surfaces,
+    remove_retired_merged_surfaces,
+)
 
 
 class TestInstallationBoundaries(unittest.TestCase):
@@ -149,6 +161,23 @@ class TestInstallationBoundaries(unittest.TestCase):
                 operation()
             self.assertEqual(local.read_text(encoding="utf-8"), content)
             self.assertEqual((self.outside / "hooks.json").read_text(encoding="utf-8"), content)
+
+    def test_uninstall_refuses_to_act_on_a_damaged_ownership_record(self):
+        install_hooks(self.root, ["codex"])
+        hook = self.root / ".vine/hooks/session_start.py"
+        hook.write_text(hook.read_text(encoding="utf-8") + "\n# user customization\n", encoding="utf-8")
+        (self.root / HASHES_FILE).write_text("{corrupt", encoding="utf-8")
+        for dry_run in (True, False):
+            with self.assertRaisesRegex(RuntimeError, "unreadable or invalid"):
+                uninstall_hooks(self.root, dry_run=dry_run)
+            with self.assertRaisesRegex(RuntimeError, "unreadable or invalid"):
+                install_hooks(self.root, ["codex"], operation="update", dry_run=dry_run)
+        self.assertIn("user customization", hook.read_text(encoding="utf-8"))
+        self.assertTrue((self.root / ".vine").is_dir())
+        # Force is the documented recovery path: it rewrites ownership from the templates.
+        install_hooks(self.root, ["codex"], mode=MODE_FORCE, operation="update")
+        self.assertEqual(json.loads((self.root / HASHES_FILE).read_text(encoding="utf-8"))["__version"], 1)
+        self.assertNotIn("user customization", hook.read_text(encoding="utf-8"))
 
     def test_uninstall_ignores_linked_manifest_entries_without_deleting_external_files(self):
         target = self.outside / "victim.txt"

@@ -4,10 +4,10 @@ import contextlib
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
-import shutil
 import unittest
 import venv
 from pathlib import Path
@@ -266,8 +266,10 @@ class TestProjectMemory(unittest.TestCase):
         self.assertNotIn("NESTED_SECRET", context_data(self.root)["text"])
         target = self.project.spec_dir / "architecture.md"
         target.unlink()
+        active = other.get_active_task_id()
+        assert active is not None, "task was not activated"
         try:
-            target.symlink_to(other.tasks_dir / other.get_active_task_id() / "spec.md")
+            target.symlink_to(other.tasks_dir / active / "spec.md")
         except OSError:
             return  # Windows without symlink privilege; junction coverage lives in Pi tests.
         self.assertNotIn("NESTED_SECRET", context_data(self.root)["text"])
@@ -410,6 +412,11 @@ class TestProjectMemory(unittest.TestCase):
         notes = self.project.tasks_dir / task["id"] / "notes.md"
         notes.write_text("## Convention Changes\n```vine-rules\n" + json.dumps(operations) + "\n```\n" + legacy, encoding="utf-8")
 
+    def status_of(self, task_id: str) -> str:
+        task = self.project.get_task(task_id)
+        assert task is not None, f"task {task_id} disappeared"
+        return str(task["status"])
+
     def test_add_revise_remove_and_retries_are_idempotent(self):
         task = self.project.create_task("Rules")
         conventions = self.project.spec_dir / "conventions.md"
@@ -459,7 +466,7 @@ class TestProjectMemory(unittest.TestCase):
                 with patch.object(cli, "get_current_project", return_value=self.project), self.assertRaises(RuntimeError):
                     cli.cmd_task_done(argparse.Namespace(id=task["id"]))
                 self.assertEqual(conventions.read_text(encoding="utf-8"), original)
-                self.assertEqual(self.project.get_task(task["id"])["status"], "planning")
+                self.assertEqual(self.status_of(task["id"]), "planning")
 
     def test_retry_after_archive_failure_does_not_reapply_rule_revision(self):
         task = self.project.create_task("Retry completion")
@@ -469,11 +476,11 @@ class TestProjectMemory(unittest.TestCase):
         with patch.object(cli, "get_current_project", return_value=self.project), contextlib.redirect_stdout(io.StringIO()):
             with patch.object(self.project, "archive_task", return_value=None), self.assertRaises(RuntimeError):
                 cli.cmd_task_done(argparse.Namespace(id=task["id"]))
-            self.assertEqual(self.project.get_task(task["id"])["status"], "planning")
+            self.assertEqual(self.status_of(task["id"]), "planning")
             first = conventions.read_text(encoding="utf-8")
             cli.cmd_task_done(argparse.Namespace(id=task["id"]))
         self.assertEqual(conventions.read_text(encoding="utf-8"), first)
-        self.assertEqual(self.project.get_task(task["id"])["status"], "done")
+        self.assertEqual(self.status_of(task["id"]), "done")
 
     def test_defaults_preserve_explicit_settings_and_cache_on_reinitialize(self):
         self.assertFalse(self.project.get_config()["mem_inject"])
@@ -593,6 +600,55 @@ class TestProjectMemory(unittest.TestCase):
         self.assertNotIn("Keep pi extension non-blocking", brief_long)
         queried = context_data(self.root, query="pi")["text"]
         self.assertIn("Keep pi extension non-blocking", queried)
+
+    def test_brief_conventions_truncate_even_without_legacy_distilled_heading(self):
+        conventions = self.project.spec_dir / "conventions.md"
+        base = conventions.read_text(encoding="utf-8")
+        extra = "\n\n".join(
+            f"- Explicit rule {i}: verify boundary condition {i} in module_{i}.py."
+            for i in range(45)
+        )
+        conventions.write_text(base + "\n\n" + extra + "\n", encoding="utf-8")
+        brief = context_data(self.root, lightweight=True)["text"]
+        self.assertIn("Omitted", brief)
+        self.assertNotIn("Explicit rule 44", brief)
+        queried = context_data(self.root, lightweight=True, query="module_44")["text"]
+        self.assertIn("Explicit rule 44", queried)
+
+    def test_code_state_hashes_in_repo_tracked_symlink_and_degrades_external_symlink(self):
+        import stat as stat_mod
+        from types import SimpleNamespace
+
+        subprocess.run(["git", "init", "-q", str(self.root)], check=True)
+        (self.root / "AGENTS.md").write_text("rules\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.root), "add", "AGENTS.md"], check=True)
+        blob = subprocess.run(
+            ["git", "-C", str(self.root), "hash-object", "-w", "--stdin"],
+            input=b"AGENTS.md", capture_output=True, check=True,
+        ).stdout.decode().strip()
+        subprocess.run(
+            ["git", "-C", str(self.root), "update-index", "--add", "--cacheinfo", f"120000,{blob},CLAUDE.md"],
+            check=True,
+        )
+        link_path = self.root / "CLAUDE.md"
+        original_lstat = Path.lstat
+
+        def fake_lstat(path):
+            if path == link_path:
+                return SimpleNamespace(st_mode=stat_mod.S_IFLNK | 0o777)
+            return original_lstat(path)
+
+        with patch.object(Path, "lstat", fake_lstat):
+            with patch("os.readlink", return_value="AGENTS.md"):
+                first = code_state(self.root)
+            with patch("os.readlink", return_value="OTHER.md"):
+                second = code_state(self.root)
+            with patch("os.readlink", return_value="../outside-secret.txt"):
+                external = code_state(self.root)
+        self.assertTrue(first.startswith("sha256:"), first)
+        self.assertTrue(second.startswith("sha256:"), second)
+        self.assertNotEqual(first, second)
+        self.assertEqual(external, "unknown")
 
 
 if __name__ == "__main__":

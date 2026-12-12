@@ -243,6 +243,13 @@ class TestParsing(MemFixture):
         self.assertEqual(digest["turns"], 1)
         self.assertEqual(digest["project"], str(self.project))
 
+        # The digest truncates the summary, so only a transcript read can find this.
+        long_summary = "background " * 40 + "rare-summary-needle"
+        self.pi_session(session_id="long-summary", summary=long_summary)
+        mem.refresh(self.project, sources=["pi"], force=True, env=self.env)
+        hits = mem.search(self.project, "rare-summary-needle", sources=["pi"], env=self.env)["hits"]
+        self.assertEqual([(hit["session"], hit["role"]) for hit in hits], [("long-summary", "summary")])
+
     def test_codex_digest_reads_the_real_envelope(self):
         path = self.codex_session()
         digest = mem.parse_session_file(path, "codex")
@@ -384,7 +391,7 @@ class TestRefreshAndCache(MemFixture):
                 own = make_session(session_id=f"own-{source}", cwd="")
                 foreign = make_session(session_id=f"foreign-{source}", cwd="",
                                        directory=host_root / f"--{self.encoded}-test--")
-                candidates = dict((str(path), host) for host, path in mem.candidate_files(self.project, [source], self.env))
+                candidates = {str(path): host for host, path in mem.candidate_files(self.project, [source], self.env)}
                 self.assertIn(str(own), candidates)
                 self.assertNotIn(str(foreign), candidates)
                 mem.refresh(self.project, sources=[source], force=True, env=self.env)
@@ -804,7 +811,7 @@ class TestQueries(MemFixture):
             self.claude_session(session_id=f"bulk-{index}", turns=[("bulk needle", "bulk answer")])
         mem.refresh(self.project, force=True, env=self.env)
         result = mem.search(self.project, "bulk", limit=3, env=self.env)
-        self.assertLessEqual(len(result["hits"]), 4)  # 3 digest hits, then no more
+        self.assertEqual(len(result["hits"]), 3)
 
     def test_search_reports_when_the_file_budget_runs_out(self):
         result = mem.search(self.project, "answer", max_files=1, limit=50, env=self.env)
@@ -816,6 +823,63 @@ class TestQueries(MemFixture):
 
     def test_empty_query_returns_nothing(self):
         self.assertEqual(mem.search(self.project, "   ", env=self.env)["hits"], [])
+
+    def test_search_records_foreign_transcripts_in_the_negative_cache(self):
+        foreign = self.codex_session(cwd=str(self.tmp / "elsewhere"))
+        self.assertFalse((mem.cache_path(self.project).parent / "ignored.json").exists())
+        mem.search(self.project, "absent", sources=["codex"], env=self.env)
+        signature = mem._file_signature(foreign)
+        if signature is None:
+            self.fail("fixture transcript disappeared")
+        self.assertEqual(mem._load_ignored_cache(self.project)[str(foreign)], [signature[0], signature[1]])
+        with patch.object(mem, "_peek_cwd", wraps=mem._peek_cwd) as heads:
+            mem.search(self.project, "absent", sources=["codex"], env=self.env)
+        self.assertEqual(heads.call_count, 0)
+
+    def test_search_replaces_digest_hit_with_line_hit_and_refresh_prunes_foreign_cache(self):
+        result = mem.search(self.project, "older question", env=self.env)
+        self.assertEqual(len(result["hits"]), 1)
+        self.assertEqual(result["hits"][0]["role"], "user")
+        self.assertGreater(result["hits"][0]["line"], 0)
+
+        # Inject a stale foreign-project entry pointing to an existing file; refresh must drop it.
+        foreign_file = self.tmp / "other-session.jsonl"
+        foreign_file.write_text("{}\n", encoding="utf-8")
+        cache = mem.load_cache(self.project)
+        cache["sessions"][str(foreign_file)] = {
+            "id": "foreign",
+            "source": "claude",
+            "path": str(foreign_file),
+            "project": str(self.tmp / "unrelated-project"),
+        }
+        mem.save_cache(self.project, cache)
+        stats = mem.refresh(self.project, force=True, env=self.env)
+        self.assertGreaterEqual(stats["removed"], 1)
+        self.assertNotIn(str(foreign_file), mem.load_cache(self.project)["sessions"])
+
+    def test_search_matches_json_escaped_queries_and_skips_foreign_dirs_without_burning_probes(self):
+        self.claude_session(
+            session_id="escaped",
+            turns=[('Check G:\\vine\\core.py and "timeout" flag', "Done")],
+        )
+        # Create many foreign Claude sessions in another project directory; they must not exhaust search probes.
+        other_project = self.tmp / "completely-other-repo"
+        other_project.mkdir()
+        other_dir = self.claude / "-completely-other-repo"
+        for i in range(210):
+            self.claude_session(
+                session_id=f"foreign-{i}",
+                cwd=str(other_project),
+                directory=other_dir,
+                turns=[("irrelevant", "text")],
+                ts=f"2026-12-01T00:{i // 60:02d}:{i % 60:02d}.000Z",
+            )
+        for query in (r"G:\vine\core.py", '"timeout"'):
+            with self.subTest(query=query):
+                res = mem.search(self.project, query, sources=["claude"], max_files=10, env=self.env)
+                self.assertFalse(res["capped"])
+                self.assertEqual(len(res["hits"]), 1)
+                self.assertEqual(res["hits"][0]["session"], "escaped")
 
     def test_transcript_returns_messages_in_order_and_bounded(self):
         entry = self.lookup("newer")
@@ -1075,6 +1139,13 @@ class TestMemCLI(MemFixture):
         self.assertIn("Refresh failed", errors.getvalue())
         self.assertIn("No cached sessions", output.getvalue())
         self.assertNotIn("No past sessions", output.getvalue())
+
+        # An internal error is not "history is unavailable": it must not look like an empty result.
+        with patch.object(cli, "get_current_project", return_value=VineProject(self.project)), patch.object(
+            cli, "refresh", side_effect=TypeError("internal invariant")
+        ), contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()), \
+             self.assertRaises(TypeError):
+            cli.cmd_mem(argparse.Namespace(mem_command="search", query="anything", json=True, all=False, limit=5))
 
     def test_mem_search_and_show(self):
         self.run_cli(["mem", "refresh", "--full"])

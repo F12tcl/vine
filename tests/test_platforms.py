@@ -4,6 +4,7 @@ import json
 import os
 import shlex
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -26,6 +27,8 @@ from vine.platforms import (
     retired_templates,
     select_platforms,
 )
+
+PACKAGE_HOOKS = Path(__file__).resolve().parent.parent / "vine" / "assets" / "hooks"
 
 
 class TestPlatformSelection(unittest.TestCase):
@@ -259,6 +262,7 @@ class TestSettingsMerge(unittest.TestCase):
             {"command": "python", "args": [script], "commandWindows": f"report {script}"},
             {"command": "python", "args": script}, {"command": f"python '{script}"},
             {"type": "prompt", "command": f"python {script}"},
+            {"command": "python3 -c 'print(\".vine/hooks/session_start.py\")'"},
         ]}
         original = {"model": "kept", "hooks": {"SessionStart": [user]}}
         for platform in ("claude", "codex"):
@@ -407,6 +411,37 @@ class TestManagedTemplates(unittest.TestCase):
 
         (self.temp_dir / "CLAUDE.md").write_text("# mine\n", encoding="utf-8")
         self.assertNotIn("CLAUDE.md", managed_templates(self.temp_dir, ["claude"]))
+
+    def test_portable_hooks_use_path_python_and_a_cwd_independent_codex_command(self):
+        claude = hook_events(self.temp_dir, "claude", portable=True)
+        codex = hook_events(self.temp_dir, "codex", portable=True)
+        expected_py = "python" if os.name == "nt" else "python3"
+        self.assertEqual(claude["SessionStart"][0]["hooks"][0]["command"], expected_py)
+        hook = codex["SessionStart"][0]["hooks"][0]
+        argv = shlex.split(hook["command"])
+        self.assertEqual(argv[:2], ["python3", "-c"])
+        self.assertIn(".vine/hooks/session_start.py", argv[2])
+        self.assertNotIn(str(self.temp_dir), argv[2])
+        # PowerShell doubles literal single quotes; the payload itself is identical.
+        self.assertIn(argv[2].replace("'", "''"), hook["commandWindows"])
+
+    def test_portable_codex_command_finds_the_hook_from_a_subdirectory(self):
+        code = shlex.split(
+            hook_events(self.temp_dir, "codex", portable=True)["SessionStart"][0]["hooks"][0]["command"]
+        )[2]
+        hooks_dir = self.temp_dir / ".vine" / "hooks"
+        hooks_dir.mkdir(parents=True)
+        for name in ("runtime.py", "records.py", "context.py", "session_start.py"):
+            shutil.copyfile(PACKAGE_HOOKS / name, hooks_dir / name)
+        (self.temp_dir / ".vine" / "config.json").write_text("{}", encoding="utf-8")
+        nested = self.temp_dir / "src" / "component"
+        nested.mkdir(parents=True)
+        result = subprocess.run(
+            [sys.executable, "-c", code], cwd=nested, input="{}",
+            capture_output=True, text=True, encoding="utf-8", timeout=30,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("vine:context:start", result.stdout)
 
 
 if __name__ == "__main__":
